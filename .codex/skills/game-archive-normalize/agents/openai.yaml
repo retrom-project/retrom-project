@@ -1,0 +1,4 @@
+interface:
+  display_name: "Game Archive Normalize"
+  short_description: "规格化原始游戏压缩包（补丁/R18/去父目录/Store ZIP 打包）"
+  default_prompt: "使用 $game-archive-normalize 对指定原始游戏目录执行解压、补丁与 R18 版本筛选、目录规范化及 store 模式 ZIP 打包校验。"
