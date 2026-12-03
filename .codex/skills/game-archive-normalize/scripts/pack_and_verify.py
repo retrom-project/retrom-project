@@ -4,11 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
+from collections import Counter
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 BACKUP_DIR_NAMES = {
@@ -23,40 +29,36 @@ BACKUP_DIR_NAMES = {
 }
 
 
-def pack_one(src_dir: Path, out_zip: Path) -> tuple[int, int]:
-    if not src_dir.is_dir():
-        raise ValueError(f"Source directory does not exist: {src_dir}")
-
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = out_zip.with_suffix(out_zip.suffix + ".tmp")
-    if tmp_zip.exists():
-        tmp_zip.unlink()
+def write_zip(src_dir: Path, candidate: Path) -> int:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
 
     file_count = 0
-    try:
-        with zipfile.ZipFile(
-            tmp_zip,
-            mode="w",
-            compression=zipfile.ZIP_STORED,
-            allowZip64=True,
-        ) as zf:
-            for dirpath, dirnames, filenames in os.walk(src_dir):
-                dirnames.sort()
-                filenames.sort()
-                for filename in filenames:
-                    full_path = Path(dirpath) / filename
-                    rel_path = full_path.relative_to(src_dir).as_posix()
-                    zf.write(full_path, arcname=rel_path)
-                    file_count += 1
-        if file_count == 0:
-            raise ValueError(f"Refusing to create empty archive from {src_dir}")
-        tmp_zip.replace(out_zip)
-    except Exception:
-        if tmp_zip.exists():
-            tmp_zip.unlink()
-        raise
+    with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for dirpath, dirnames, filenames in os.walk(src_dir, onerror=raise_walk_error):
+            dirnames.sort()
+            for filename in sorted(filenames):
+                full_path = Path(dirpath) / filename
+                zf.write(full_path, arcname=full_path.relative_to(src_dir).as_posix())
+                file_count += 1
+    if not file_count:
+        raise ValueError(f"Refusing to create empty archive from {src_dir}")
+    return file_count
 
-    return file_count, out_zip.stat().st_size
+
+def verify_runtime_files(zf: zipfile.ZipFile, expected: dict) -> None:
+    counts = Counter(info.filename for info in zf.infolist() if not info.is_dir())
+    for member, digest in expected.items():
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise ValueError(f"Invalid SHA-256 in runtime manifest for {member!r}")
+        if counts[member] != 1:
+            raise ValueError(f"Expected one runtime member {member!r}, found {counts[member]}")
+        with zf.open(member) as source:
+            checksum = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                checksum.update(block)
+        if checksum.hexdigest() != digest.lower():
+            raise ValueError(f"Runtime SHA-256 mismatch for {member!r}")
 
 
 def verify_zip(
@@ -64,6 +66,7 @@ def verify_zip(
     *,
     require_root_exe: bool = True,
     allow_backups: bool = False,
+    runtime_files: dict | None = None,
 ) -> tuple[int, int, list[str]]:
     if not zip_path.is_file():
         raise ValueError(f"ZIP file not found: {zip_path}")
@@ -115,6 +118,9 @@ def verify_zip(
                     f"{zip_path.name}: leftover backup folders at root: {found_backups}"
                 )
 
+        if runtime_files is not None:
+            verify_runtime_files(zf, runtime_files)
+
         if shutil.which("7z") is None:
             bad = zf.testzip()
             if bad is not None:
@@ -133,21 +139,52 @@ def verify_zip(
     return len(infos), zip_path.stat().st_size, tops
 
 
+def check_candidate(path: Path, args: argparse.Namespace) -> None:
+    evidence = ["ZIP structure and CRC"]
+    runtime_files = None
+    if args.references is not None:
+        if path.name not in args.references:
+            raise ValueError(f"No runtime manifest entry for {path.name}")
+        runtime_files = args.references[path.name]
+        if not isinstance(runtime_files, dict) or not runtime_files:
+            raise ValueError("Runtime manifest needs a non-empty file map for this ZIP")
+        evidence.append(f"{len(runtime_files)} runtime file hash(es)")
+    count, size, tops = verify_zip(
+        path,
+        require_root_exe=not args.no_exe_check,
+        allow_backups=args.allow_backups,
+        runtime_files=runtime_files,
+    )
+    if args.runtime_check:
+        subprocess.run([args.runtime_check, path], check=True)
+        evidence.append("runtime validator passed")
+    elif runtime_files is None:
+        evidence.append("runtime resources not checked")
+    print(
+        f"OK: {path.name} | {count} files | {size:,} bytes | {', '.join(evidence)} | tops={tops[:6]}",
+        flush=True,
+    )
+
+
+def pack_one(src: Path, out: Path, args: argparse.Namespace) -> None:
+    if not src.is_dir():
+        raise ValueError(f"Source directory does not exist: {src}")
+    if out.is_relative_to(src.resolve()):
+        raise ValueError(f"Output must be outside the game directory: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".normalize-") as work:
+        candidate = Path(work) / out.name
+        count = write_zip(src, candidate)
+        size = candidate.stat().st_size
+        if not args.no_verify:
+            check_candidate(candidate, args)
+        candidate.replace(out)
+    status = " (unverified)" if args.no_verify else ""
+    print(f"PACKED{status}: {out} | {count} files | {size:,} bytes", flush=True)
+
+
 def cmd_pack_one(args: argparse.Namespace) -> int:
-    src = Path(args.src_dir).resolve()
-    out = Path(args.out_zip).resolve()
-    count, size = pack_one(src, out)
-    print(f"PACKED: {out} | {count} files | {size:,} bytes", flush=True)
-    if not args.no_verify:
-        v_count, v_size, tops = verify_zip(
-            out,
-            require_root_exe=not args.no_exe_check,
-            allow_backups=args.allow_backups,
-        )
-        print(
-            f"OK: {out.name} | {v_count} files | {v_size:,} bytes | store-only | tops={tops[:6]}",
-            flush=True,
-        )
+    pack_one(Path(args.src_dir).resolve(), Path(args.out_zip).resolve(), args)
     return 0
 
 
@@ -161,21 +198,7 @@ def cmd_pack_dir(args: argparse.Namespace) -> int:
     if not subdirs:
         raise ValueError(f"No game directories found under {staged}")
 
-    for src in subdirs:
-        out = out_dir / f"{src.name}.zip"
-        count, size = pack_one(src, out)
-        print(f"PACKED: {out} | {count} files | {size:,} bytes", flush=True)
-        if not args.no_verify:
-            v_count, v_size, tops = verify_zip(
-                out,
-                require_root_exe=not args.no_exe_check,
-                allow_backups=args.allow_backups,
-            )
-            print(
-                f"OK: {out.name} | {v_count} files | {v_size:,} bytes | store-only | tops={tops[:6]}",
-                flush=True,
-            )
-    return 0
+    return run_batch(subdirs, lambda src: pack_one(src, out_dir / f"{src.name}.zip", args))
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -190,17 +213,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not zips:
         raise ValueError(f"No .zip files found in {target}")
 
-    for zp in zips:
-        v_count, v_size, tops = verify_zip(
-            zp,
-            require_root_exe=not args.no_exe_check,
-            allow_backups=args.allow_backups,
-        )
-        print(
-            f"OK: {zp.name} | {v_count} files | {v_size:,} bytes | store-only | tops={tops[:6]}",
-            flush=True,
-        )
-    return 0
+    return run_batch(zips, lambda path: check_candidate(path, args))
+
+
+def run_batch(paths: Iterable[Path], operation: Callable[[Path], None]) -> int:
+    result = 0
+    for path in paths:
+        try:
+            operation(path)
+        except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+            print(f"ERROR: {path.name}: {exc}", file=sys.stderr, flush=True)
+            result = 1
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -212,7 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_one = sub.add_parser("pack-one", help="Pack a single game root directory into a ZIP file.")
     p_one.add_argument("src_dir", help="Normalized game root directory (its contents become ZIP root).")
     p_one.add_argument("out_zip", help="Output .zip file path.")
-    p_one.add_argument("--no-verify", action="store_true", help="Skip verification after packing.")
+    p_one.add_argument("--no-verify", action="store_true", help="Write an unverified diagnostic ZIP.")
     p_one.add_argument("--no-exe-check", action="store_true", help="Do not require a .exe at ZIP root.")
     p_one.add_argument("--allow-backups", action="store_true", help="Allow known backup directory names at root.")
     p_one.set_defaults(func=cmd_pack_one)
@@ -220,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dir = sub.add_parser("pack-dir", help="Pack every immediate subdirectory of staged_dir into out_dir.")
     p_dir.add_argument("staged_dir", help="Directory containing one subdirectory per normalized game.")
     p_dir.add_argument("out_dir", help="Output directory for <game>.zip archives.")
-    p_dir.add_argument("--no-verify", action="store_true", help="Skip verification after packing.")
+    p_dir.add_argument("--no-verify", action="store_true", help="Write unverified diagnostic ZIPs.")
     p_dir.add_argument("--no-exe-check", action="store_true", help="Do not require a .exe at ZIP root.")
     p_dir.add_argument("--allow-backups", action="store_true", help="Allow known backup directory names at root.")
     p_dir.set_defaults(func=cmd_pack_dir)
@@ -231,6 +255,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--allow-backups", action="store_true", help="Allow known backup directory names at root.")
     p_ver.set_defaults(func=cmd_verify)
 
+    for command in (p_one, p_dir, p_ver):
+        command.add_argument(
+            "--runtime-manifest", type=Path,
+            help="JSON mapping ZIP names to runtime member paths and their reference SHA-256 hashes.",
+        )
+        command.add_argument(
+            "--runtime-check", type=Path,
+            help="Path to a trusted executable that takes one ZIP path and exits zero on success.",
+        )
+
     return parser
 
 
@@ -238,6 +272,15 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
+        if getattr(args, "no_verify", False) and (args.runtime_manifest or args.runtime_check):
+            raise ValueError("--no-verify conflicts with runtime verification")
+        args.references = None
+        if args.runtime_manifest is not None:
+            args.references = json.loads(args.runtime_manifest.read_text(encoding="utf-8"))
+            if not isinstance(args.references, dict):
+                raise ValueError("Runtime manifest must map ZIP names to runtime files")
+        if args.runtime_check:
+            args.runtime_check = args.runtime_check.resolve()
         return args.func(args)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
