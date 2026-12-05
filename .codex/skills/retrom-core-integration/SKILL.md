@@ -32,7 +32,8 @@ description: 在 Retrom 首次接入新的浏览器游戏核心，或为已接�
 ## 实施顺序
 
 1. **确定接入边界。** 查明上游来源与再分发许可、浏览器构建方式、游戏文件与 BIOS/外设要求、资源体量、核心是否能按偏移读取内容及已知限制。逐平台核对核心实际支持的内容格式、扩展名、主文件与伴随文件、BIOS，以及 Retrom 当前的平台识别和 Target binding；标明核心能运行但产品尚未暴露的组合，用真实样本确定接入范围。确认有会话授权使用的游戏/BIOS；没有实际样本时明确产品验收会被阻断，不能用模拟画面替代。除上述公开测试账号外，第三方游戏、BIOS、凭据与核心构建产物不得提交到仓库。
-2. **准备隔离源码。** 跨仓实施使用命名 PFB，并按 [retrom-pfb-workflow](../retrom-pfb-workflow/SKILL.md) 准备同一 PFB 树中的 Retrom、runtime 与 core worktree。新增依赖只改该 PFB 的 Retrom `workspace/manifest.yaml`。若用户明确要求直接修改基线，遵从用户范围。fork 存在时按其维护分支开发，不把 Retrom 补丁写入上游镜像分支；是否 fork 或向远端写入以本次会话授权为准。
+2. **准备隔离源码与正式核心 Fork。** 跨仓实施使用命名 PFB，并按 [retrom-pfb-workflow](../retrom-pfb-workflow/SKILL.md) 准备同一 PFB 树中的 Retrom、runtime 与 core worktree。新增依赖只改该 PFB 的 Retrom `workspace/manifest.yaml`。若用户明确要求直接修改基线，遵从用户范围。
+   **凡是基于 GitHub 公开上游仓库集成的第三方核心，必须通过 GitHub Fork 机制在 `retrom-project` 组织下创建正式 Fork（如 `gh repo fork <upstream-owner>/<upstream-repo> --org retrom-project --clone=false` 或等价 GitHub Forks API），保留 GitHub Fork Network 上游关系后再基于维护分支（`retrom/<baseline>`）开发与推送；严禁先本地 `git clone` 上游再通过 `gh repo create` 建空仓库推送代码。** 仅两类情况允许在 `retrom-project` 下创建非 Fork 独立仓库（`fork: false`）：（a）无单上游源码树可分叉的自研独立核心或纯封装仓库（按 `sourceKind: "original"` 管理，如 `catsystem2-web`、`renpy-web`）；（b）上游托管在非 GitHub 平台（如 GitLab）导致 GitHub 无法建立 Fork 关系，须在 `retrom-fork.json` 与仓库说明中明确标注镜像来源。首次向新核心仓库推送代码、提 PR 或发布前，须通过 `gh api /repos/retrom-project/<repo>` 核验 `fork == true` 且 `parent.full_name` 与上游一致（上述两类合法独立仓除外）；若尚未获得远端 fork/写入授权或缺少权限，须先向用户确认，不得以新建空仓绕过。fork 存在时按其维护分支开发，不把 Retrom 补丁写入上游镜像分支；是否 fork 或向远端写入以本次会话授权为准。
 3. **收敛核心 fork CI。** fork 后、首次推送集成改动前，检查全部 CI 配置及其引用的工作流、脚本、job 和构建矩阵。在 fork 维护分支移除与 Retrom Web 集成无关的 CI，包括桌面/移动端、多操作系统和多架构的原生二进制构建、打包及上游专用发布；runner 和矩阵只保留 Web 构建、浏览器验证及其必需工具所需的范围。上游缺少以下任一类 CI 时，在 fork 中补齐：
 
    **PR 质量检查：** 通过 `pull_request` 触发，执行与 Web 路径有关的静态检查、测试、Web 构建和浏览器启动检查；与 tag 发布复用同一 Web 构建入口。
@@ -50,10 +51,10 @@ description: 在 Retrom 首次接入新的浏览器游戏核心，或为已接�
    每个接入 Content I/O 的 Target 都须验证冷缓存全量下载覆盖全部游戏内容、完成后可断网游玩并响应真实输入，以及退出后用独立 runtime 实例创建新 Launch 的缓存复用。支持按需模式时，切回 `ON_DEMAND` 后启动和游玩不得触发游戏内容网络请求；仅支持 `PRELOAD_ONLY` 时，重复启动同样不得重复下载。禁用浏览器普通 HTTP 缓存后记录完整缓存的文件数、字节数和新 Launch 的游戏内容请求数，不能只凭下载完成提示或首帧判定通过；页面、鉴权、Provider 程序和远程存档请求须与游戏内容请求区分。另行验证预下载进度、下载中退出取消及缓存失败提示。
    每个新增平台 Target 至少用一个真实、可游玩的游戏验证手柄输入。先核对该游戏实际使用的核心按键映射，确认开局必需按键（如投币、Start）没有映射到 `SWITCH_NOTHING` 等无效操作；再从 Retrom 产品页面实际操作手柄，记录操作前状态、按键及操作后可观察的游戏状态，确认能进入可玩状态并完成方向和主要操作。调试面板提供按键显示时，核对其显示与实际按键一致。仅收到浏览器按键事件、调用了输入接口或看到待机动画变化，均不能算输入 Case 通过；无法证明状态转换时，明确标记该 Case 未通过并保留证据。
    接入改动触及共享内容加载、宿主显示或渲染路径时，选有代表性的现有核心做回归。涉及高分辨率或性能时，记录实际渲染尺寸、帧率和主线程负载；缩小并恢复浏览器视口后，核对 iframe、画布尺寸与游戏原有宽高比。通用像素预算和布局问题应在所属共享层解决，不为单一平台增加特例。保留错误记录、结构化结果和当次截图，并逐图检查。修复失败后重跑原 Case；单一游戏通过仅证明该样本，多游戏验证须落到通用缺陷修复而非个案绕过。评审与验收时须核查核心、retrom-runtime 与 Retrom 改动，确认未引入按游戏维护的白名单或基于游戏身份的特例分支。
-8. **按依赖顺序发布。** 候选通过后，若核心资产改变，先确认核心 fork 的 PR 质量检查通过，再按 fork 维护规则合入并发布不可移动的核心 tag，确认 tag 自动触发的 Web 发布流水线通过，复核对应 tag 的 Release 资产、许可证、commit 与摘要；再把 runtime 的候选来源换成固定的 repository、tag、commit、asset 与 ABI。核心资产未变时沿用已有固定来源。运行 runtime 的 Provider/聚合门禁，合入并发布 runtime tag；最后用 Retrom 的 `runtime-provider-pin-release` 固定已发布 runtime tag，准备并导入正式 Provider，重跑同一产品 Case。Retrom 合并前核对 PR 的 `branch-image/build` 通过，不在本地为发布门禁重复构建双镜像；GHCR 分支镜像只供测试，生产镜像由 Retrom tag 流水线独立构建并发布。正式锁定中不得出现候选摘要、工作树路径或浮动分支。PR、合入、tag 和对外发布须由本次或此前会话的用户授权覆盖；已授权时直接推进。
+8. **按依赖顺序发布。** 候选通过后，若核心资产改变，先确认基于 GitHub 上游的核心仓库为正式 Fork（`fork: true` 且 `parent.full_name` 指向目标上游）且核心 fork 的 PR 质量检查通过，再按 fork 维护规则合入并发布不可移动的核心 tag，确认 tag 自动触发的 Web 发布流水线通过，复核对应 tag 的 Release 资产、许可证、commit 与摘要；再把 runtime 的候选来源换成固定的 repository、tag、commit、asset 与 ABI。核心资产未变时沿用已有固定来源。运行 runtime 的 Provider/聚合门禁，合入并发布 runtime tag；最后用 Retrom 的 `runtime-provider-pin-release` 固定已发布 runtime tag，准备并导入正式 Provider，重跑同一产品 Case。Retrom 合并前核对 PR 的 `branch-image/build` 通过，不在本地为发布门禁重复构建双镜像；GHCR 分支镜像只供测试，生产镜像由 Retrom tag 流水线独立构建并发布。正式锁定中不得出现候选摘要、工作树路径或浮动分支。PR、合入、tag 和对外发布须由本次或此前会话的用户授权覆盖；已授权时直接推进。
 
 ## 正式复验与交付
 
 正式包复验要核对实际运行的 core、Provider Bundle/module 和版本，并覆盖产品 Case 声明的每个阶段；视觉小说须用正式资产按专项清单及游戏覆盖数重新复验，不能仅引用候选结果。如果复用已发布游戏而跳过 Review Preview，须另行验证正式资产的审核预览；无法完成时按验收规范报告缺口，不能宣称正式版全链路通过。
 
-交付时报告各仓分支、PR/tag/Release、核心 fork 的 CI 精简/补齐项及 PR 检查与 tag 发布流水线结果、真实运行的资产摘要、候选与正式 Case 结果、逐图复核结论、未覆盖的 BIOS/外设/游戏范围、PFB 状态，以及基线 checkout 和工作树是否干净。视觉小说附专项清单规定的逐游戏结果和覆盖证据。只记录已验证的能力与发布结果。
+交付时报告各仓分支、PR/tag/Release、新增/改动核心仓库的 Fork 归属核验（`fork: true` 与 `parent.full_name`，或说明合法独立/非 GitHub 镜像仓）、核心 fork 的 CI 精简/补齐项及 PR 检查与 tag 发布流水线结果、真实运行的资产摘要、候选与正式 Case 结果、逐图复核结论、未覆盖的 BIOS/外设/游戏范围、PFB 状态，以及基线 checkout 和工作树是否干净。视觉小说附专项清单规定的逐游戏结果和覆盖证据。只记录已验证的能力与发布结果。
