@@ -1,0 +1,4 @@
+interface:
+  display_name: "Retrom 游戏包存储约定"
+  short_description: "规范游戏包内 .retrom/ 统一目录结构、清单校验与隔离红线"
+  default_prompt: "使用 $retrom-package-storage 按 .retrom/ 统一目录约定设计、生成或校验游戏包内预处理产物，并核查核心与 runtime 的隔离边界。"

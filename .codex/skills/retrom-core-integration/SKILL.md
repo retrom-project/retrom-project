@@ -17,6 +17,12 @@ description: 在 Retrom 首次接入新的浏览器游戏核心，或为已接�
 
 本地 `RETROM_MODE=test` 开发实例的默认测试账号为 `test/test`。产品验收先使用该账号；环境已显式覆盖账号或密码时以实际配置为准。若登录失败，先核对测试模式与配置，确认没有可用测试凭据后再向用户询问。不要将此账号用于正式环境。
 
+## 游戏包存储与补丁覆盖约定（`.retrom/`）
+
+所有由 Retrom 预处理、规范化或离线静态提取写入游戏包内的文件与目录，必须统一收口在 `<projectRoot>.retrom/` 下（如 `patches/<id>/` 与 `launches/<id>.json`），核心与 `retrom-runtime` 在未启用覆盖层时必须统一忽略 `.retrom/`，严禁平铺新增顶层点目录。目录布局、清单完整性校验与隔离红线见 [retrom-package-storage](../retrom-package-storage/SKILL.md)。
+
+当新接入核心需要支持第三方补丁覆盖或管理/审核阶段多方案切换时，遵循 [retrom-patch-overlay](../retrom-patch-overlay/SKILL.md) 统一实现非执行静态提取、核心 `overlayRoots` / `overlayFontPath`、`retrom-runtime` 清单发现与存档身份隔离，以及管理端共享 `LaunchSchemeSelector` 接入（不在玩家游戏详情页暴露多入口切换 UI）。
+
 ## 视觉小说专项验收
 
 核心或本次接入的 Target 用于运行视觉小说时，须在准备真实样本和规划 Case 前读取 [视觉小说专项验收](references/visual-novel-acceptance.md)。本分类叠加原有核心集成要求，覆盖画面与字体、普通及快速存读档、同步频率、截图、多槽位、存档页按钮、帧率、游戏底部工具条和自绘弹窗；不替代原有输入、新 Launch 恢复、Content I/O 或其他准入门禁。

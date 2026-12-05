@@ -1,0 +1,4 @@
+interface:
+  display_name: "Retrom 补丁覆盖层与启动方案"
+  short_description: "规范跨核心补丁静态提取、覆盖层加载、存档隔离与审核阶段启动方案切换"
+  default_prompt: "使用 $retrom-patch-overlay 按统一覆盖层与审核阶段启动方案规范实现或验收第三方游戏补丁支持。"
