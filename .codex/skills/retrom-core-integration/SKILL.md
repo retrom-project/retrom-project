@@ -25,7 +25,9 @@ description: 在 Retrom 首次接入新的浏览器游戏核心，或为已接�
 
 ## 视觉小说专项验收
 
-核心或本次接入的 Target 用于运行视觉小说时，须在准备真实样本和规划 Case 前读取 [视觉小说专项验收](references/visual-novel-acceptance.md)。本分类叠加原有核心集成要求，覆盖画面与字体、普通及快速存读档、同步频率、截图、多槽位、存档页按钮、帧率、游戏底部工具条和自绘弹窗；不替代原有输入、新 Launch 恢复、Content I/O 或其他准入门禁。
+核心或本次接入的 Target 用于运行视觉小说时，须在准备真实样本和规划 Case 前读取 [视觉小说专项验收](references/visual-novel-acceptance.md)。本分类叠加原有核心集成要求，覆盖画面与字体（默认原始画面渲染）、普通及快速存读档、同步频率、截图、多槽位、存档页按钮、帧率、游戏底部工具条、自绘弹窗与 CG/Scene 模式（如有）；不替代原有输入、新 Launch 恢复、Content I/O 或其他准入门禁。
+
+**视觉小说默认画面模式约定：** 所有视觉小说类 Target 须在 `retrom-runtime` Target 声明中统一使用 `videoModes: ["original", "smooth"]`（移除 `"pixel"`），确保画布与播放器默认按**原始画面（`original` / `image-rendering: auto`）**渲染，禁止为视觉小说核心启用或默认使用 `pixel`（锐利像素）模式；同时确认核心/隔离桥接支持 `setVideoMode("original")`、Retrom 平台分类（`platform-category.ts`）已归入 `"visual-novel"`，且模拟器设置面板默认选中“原始画面”且不出现“锐利像素”。
 
 游戏覆盖数与逐款检查按专项清单统一执行，候选和正式包分别满足要求。候选专项未通过时不得进入正式发布；正式包专项未通过时不得宣称复验通过或集成完成。任一必需条件不满足、未执行或缺少证据，均须继续优化、修复和复测，直到全部适用条件满足。
 
