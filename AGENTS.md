@@ -51,6 +51,10 @@ For a feature still under development without those consumers or data, edit its 
 
 Apply this rule to the affected feature, not to unrelated contracts that are already in use. User instructions to preserve particular consumers or data take precedence. If development fixtures need rebuilding, follow the existing scoped PFB data procedures; this rule does not authorize deleting mounted sources, production data or another PFB. Software release numbers, immutable artifact tags and content digests still follow their release rules.
 
+## Incremental commits
+
+During development, commit each completed small feature, logical increment, or bug fix promptly on the active working/PFB branch in the owning child repository instead of accumulating a large pile of uncommitted local changes. Stage only the files belonging to the completed change, preserve any pre-existing unrelated dirty files, and run targeted verification for that increment before committing. Local commits on the working branch do not require waiting for end-of-task release approval; pushing, opening or merging PRs, tagging, and deploying remain subject to explicit user authorization.
+
 ## PFB development
 
 PFB source isolation mirrors the baseline layout below `.worktree/<pfb>/project/`:
