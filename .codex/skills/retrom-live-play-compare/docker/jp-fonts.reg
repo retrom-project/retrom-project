@@ -1,0 +1,32 @@
+REGEDIT4
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\Nls\CodePage]
+"ACP"="932"
+"OEMCP"="932"
+"MACCP"="10001"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"MS Gothic"="VL PGothic"
+"MS PGothic"="VL PGothic"
+"MS UI Gothic"="VL PGothic"
+"MS Mincho"="VL Gothic"
+"MS PMincho"="VL PGothic"
+"Meiryo"="VL PGothic"
+"Meiryo UI"="VL PGothic"
+"SimSun"="WenQuanYi Micro Hei"
+"Microsoft YaHei"="WenQuanYi Micro Hei"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink]
+"Tahoma"="VL-PGothic-Regular.ttf,VL PGothic"
+"MS UI Gothic"="VL-PGothic-Regular.ttf,VL PGothic"
+"MS PGothic"="VL-PGothic-Regular.ttf,VL PGothic"
+"MS Gothic"="VL-Gothic-Regular.ttf,VL Gothic"
+"SimSun"="wqy-microhei.ttc,WenQuanYi Micro Hei"
+
+[HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]
+"MS Gothic"="VL PGothic"
+"MS PGothic"="VL PGothic"
+"MS UI Gothic"="VL PGothic"
+"MS Mincho"="VL Gothic"
+"MS PMincho"="VL PGothic"
+"Tahoma"="VL PGothic"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Retrom 实机游玩对比"
+  short_description: "通过可复用 Wine 容器深度比对画面与分支，期间持续记录差异与快照，完成后统一归类根因、批量通用修复并读档复验"
+  default_prompt: "使用 $retrom-live-play-compare 启动可复用 Wine 实机对比环境，深度覆盖过场/对话/章节与多分支，比对期间持续记录文字/物品/角色/动画差异与存档快照（非阻断不中断），完成后统一归类根因、批量通用修复并集中读档复验。"
