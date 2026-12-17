@@ -1,0 +1,3 @@
+interface:
+  display_name: "Retrom Playwright Browser"
+  short_description: "GPU-accelerated Playwright Chromium launcher, telemetry, FPS & capture helper"
