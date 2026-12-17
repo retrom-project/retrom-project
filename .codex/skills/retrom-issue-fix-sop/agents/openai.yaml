@@ -1,0 +1,4 @@
+interface:
+  display_name: "Retrom 问题排查修复闭环 SOP"
+  short_description: "规范问题修复后的同类静态扫描回扫、外部 Issue 实机游戏验收及按发版时机评论关闭流程"
+  default_prompt: "使用 $retrom-issue-fix-sop 在完成问题排查与修复后，落实同类缺陷的静态扫描补齐与批量游戏回扫、外部 Issue 对应游戏实机验收，以及按核实结果和发版时机完成 Issue 评论与关闭。"
