@@ -27,11 +27,12 @@
     "notes": "顺利进入标题界面并开启新游戏。"
   },
   "fps": {
-    "scene": "in_game",
+    "scene": "in_game_active",
     "avg_fps": 59.8,
     "min_fps": 56.0,
     "max_fps": 60.2,
     "frame_time_ms": { "avg": 16.72, "p50": 16.67, "p95": 17.4, "max": 22.1 },
+    "hitches": { "gt33ms": 0, "gt50ms": 0, "gt100ms": 0, "gt250ms": 0 },
     "window_ms": 2500,
     "frames": 150,
     "gpu_mode": "egl",
@@ -75,15 +76,30 @@
   "errors": {
     "severity": "none",
     "console_error_count": 0,
+    "console_warning_count": 0,
     "page_error_count": 0,
     "http_error_count": 0,
     "request_failed_count": 0,
+    "console_errors": [],
+    "console_warnings": [],
+    "page_errors": [],
+    "http_errors": [],
+    "failed_requests": [],
+    "dialogs": [],
     "engine_exceptions": [],
     "missing_plugins_or_assets": [],
     "font_warnings": [],
-    "console_errors": [],
-    "http_errors": [],
-    "dialogs": []
+    "console_triage": [
+      {
+        "level": "warn",
+        "pattern": "WebGL: INVALID_VALUE: ...",
+        "count": 2,
+        "impact": "none",
+        "source": "core WebGL texture upload path (RenderManager_ogl.cpp)",
+        "action": "mitigate_generic",
+        "notes": "对画面无明显影响，但可在核心侧通用规避以避免控制台噪声。"
+      }
+    ]
   },
   "screenshots": {
     "boot": "/abs/path/01_boot.webp",
@@ -104,6 +120,11 @@
   - `blocked`：PFB 导入/规范化阶段即失败，未能进入运行环节。
 - **单项检查 `status`**：`pass` | `partial` | `fail` | `n/a` | `blocked`。
 - **`errors.severity`**：`none` | `minor`（无感告警） | `major`（影响画面/功能的可见报错） | `fatal`（崩溃/阻断启动）。
+- **`errors.console_triage[]` 字段约定**：
+  - `level`：`error` | `warn` | `pageerror` | `dialog`
+  - `impact`：`blocking`（阻断启动/推进） | `degraded`（影响画面、功能、音频或存档） | `none`（无实际可玩性影响）
+  - `source`：明确触发源头（如核心源码模块、runtime/宿主封装、缺失可选插件、上游游戏脚本自身提示或浏览器/驱动层告警）
+  - `action`：`fix_generic`（有影响 → 必须通用修复） | `mitigate_generic`（无影响但可在平台/核心侧通用规避 → 通用规避） | `accept_benign`（无影响且无法通用规避 → 留档来源，不强行绕过）
 
 ## 3. `playtest_ctl.mjs act` 支持的交互步骤（`--steps`）
 

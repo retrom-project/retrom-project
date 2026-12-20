@@ -202,6 +202,10 @@ export class PlaytestHarness {
 
     this.engineLogs = [];
     this.engineHighlights = [];
+    this.consoleErrorMap = new Map();
+    this.consoleWarnMap = new Map();
+    this.consoleErrorSamples = [];
+    this.consoleWarnSamples = [];
     this.dialogs = [];
     this.saveApiEvents = [];
     this.shotCounter = 0;
@@ -228,9 +232,33 @@ export class PlaytestHarness {
     this.page.on('console', (msg) => {
       const type = msg.type();
       const text = msg.text();
+      const now = Date.now();
+      const rawLoc = typeof msg.location === 'function' ? msg.location() : null;
+      const location = rawLoc && (rawLoc.url || rawLoc.lineNumber)
+        ? { url: rawLoc.url || '', line: rawLoc.lineNumber ?? null, col: rawLoc.columnNumber ?? null }
+        : null;
+
+      if (type === 'error' || type === 'warning') {
+        const clipped = text.slice(0, 2000);
+        const bucketMap = type === 'error' ? this.consoleErrorMap : this.consoleWarnMap;
+        const samples = type === 'error' ? this.consoleErrorSamples : this.consoleWarnSamples;
+        const key = `${clipped}@@${location?.url || ''}`;
+        const existing = bucketMap.get(key);
+        if (existing) {
+          existing.count += 1;
+          existing.lastTs = now;
+        } else if (bucketMap.size < 200) {
+          bucketMap.set(key, { text: clipped, count: 1, firstTs: now, lastTs: now, location });
+        }
+        samples.push({ ts: now, text: clipped, location });
+        if (samples.length > 200) {
+          samples.splice(0, samples.length - 150);
+        }
+      }
+
       const matchesPrefix = this.logAll || this.logPrefixes.some((p) => text.includes(p));
       if (matchesPrefix || type === 'error' || type === 'warning') {
-        const entry = { ts: Date.now(), type, category: classifyEngineLog(text), text: text.slice(0, 2000) };
+        const entry = { ts: now, type, category: classifyEngineLog(text), text: text.slice(0, 2000), ...(location ? { location } : {}) };
         this.engineLogs.push(entry);
         if (this.engineLogs.length > 2000) {
           this.engineLogs.splice(0, this.engineLogs.length - 1500);
@@ -288,6 +316,10 @@ export class PlaytestHarness {
     this.telemetry?.reset();
     this.engineLogs = [];
     this.engineHighlights = [];
+    this.consoleErrorMap.clear();
+    this.consoleWarnMap.clear();
+    this.consoleErrorSamples = [];
+    this.consoleWarnSamples = [];
     this.dialogs = [];
     this.saveApiEvents = [];
     this.shotCounter = 0;
@@ -783,6 +815,16 @@ export class PlaytestHarness {
           }
           const minFps = bucketFps.length ? Math.min(...bucketFps) : avgFps;
           const maxFps = bucketFps.length ? Math.max(...bucketFps) : avgFps;
+          let gt33ms = 0;
+          let gt50ms = 0;
+          let gt100ms = 0;
+          let gt250ms = 0;
+          for (const d of deltas) {
+            if (d > 33.3) gt33ms += 1;
+            if (d > 50) gt50ms += 1;
+            if (d > 100) gt100ms += 1;
+            if (d > 250) gt250ms += 1;
+          }
 
           resolve({
             window_ms: Math.round(totalMs),
@@ -796,6 +838,7 @@ export class PlaytestHarness {
               p95: Math.round(pick(0.95) * 100) / 100,
               max: Math.round((sorted.length ? sorted[sorted.length - 1] : 0) * 100) / 100,
             },
+            hitches: { gt33ms, gt50ms, gt100ms, gt250ms },
           });
           return;
         }
@@ -1023,14 +1066,24 @@ export class PlaytestHarness {
 
   getDiagnostics() {
     const base = this.telemetry ? this.telemetry.getSummary() : {};
+    const consoleErrorsSummary = [...this.consoleErrorMap.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 50);
+    const consoleWarningsSummary = [...this.consoleWarnMap.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 50);
     return {
       consoleErrorCount: base.consoleErrorCount || 0,
       consoleWarningCount: base.consoleWarningCount || 0,
+      consoleDistinctErrorCount: this.consoleErrorMap.size,
+      consoleDistinctWarningCount: this.consoleWarnMap.size,
       pageErrorCount: base.pageErrorCount || 0,
       requestFailedCount: base.requestFailedCount || 0,
       httpErrorCount: base.httpErrorCount || 0,
-      consoleErrors: (base.consoleErrors || []).slice(-30),
-      consoleWarnings: (base.consoleWarnings || []).slice(-30),
+      consoleErrorsSummary,
+      consoleWarningsSummary,
+      consoleErrors: this.consoleErrorSamples.slice(-30),
+      consoleWarnings: this.consoleWarnSamples.slice(-30),
       pageErrors: (base.pageErrors || []).slice(-20),
       requestFailed: (base.requestFailed || []).slice(-20),
       httpErrors: (base.httpErrors || []).slice(-20),
