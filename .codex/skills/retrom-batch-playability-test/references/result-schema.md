@@ -1,0 +1,124 @@
+# 批量可玩性测试结果 Schema 与驱动指令参考
+
+## 1. 单游戏结果 JSON Schema
+
+每款游戏完成测试后立即落盘为独立 JSON（如 `game_<index>.json`），全部完成后汇总为 `summary.json`；所有临时结果与截图均保存在忽略目录或 scratch 目录，严禁提交到任何仓库。
+
+```json
+{
+  "index": 1,
+  "filename": "example-game.zip",
+  "game_id": "uuid-or-null-if-import-failed",
+  "title": "Example Game",
+  "platform": "kirikiri",
+  "core_id": "kirikiri2",
+  "tested_by": "tester-1",
+  "tested_at": "2026-01-01T00:00:00Z",
+  "pfb_purpose": "play",
+  "import_status": "ok",
+  "import_error": null,
+  "overall_status": "pass",
+  "boot_screen": {
+    "status": "pass",
+    "boot_ms": 4200,
+    "canvas_resolution": "1280x720",
+    "reaches_title": true,
+    "reaches_ingame": true,
+    "notes": "顺利进入标题界面并开启新游戏。"
+  },
+  "fps": {
+    "scene": "in_game",
+    "avg_fps": 59.8,
+    "min_fps": 56.0,
+    "max_fps": 60.2,
+    "frame_time_ms": { "avg": 16.72, "p50": 16.67, "p95": 17.4, "max": 22.1 },
+    "window_ms": 2500,
+    "frames": 150,
+    "gpu_mode": "egl",
+    "hardware_accelerated": true,
+    "webgl_renderer": "ANGLE (...)",
+    "title_avg_fps": 60.0
+  },
+  "patch_mount": {
+    "status": "pass",
+    "has_patches": true,
+    "patch_types_detected": ["patch_xp3"],
+    "retrom_launch_schemes": [],
+    "active_overlay_files_count": 0,
+    "observed_language": "zh-CN",
+    "expected_language": "zh-CN",
+    "mounted_and_effective": true,
+    "notes": "补丁归档正常挂载，标题、界面与对话均显示简体中文。"
+  },
+  "text_render": {
+    "status": "pass",
+    "script_languages": ["zh-CN"],
+    "tofu_or_missing_glyphs": false,
+    "mojibake_or_encoding_error": false,
+    "overlap_or_clipping": false,
+    "sample_visible_text": "「……早上好。」",
+    "notes": "中文字形与标点清晰，无缺字、乱码或越界裁剪。"
+  },
+  "save_load": {
+    "status": "pass",
+    "save_semantics": "GAME_SAVE",
+    "save_method": "in_game_menu_slot_1",
+    "host_save_sync_triggered": true,
+    "in_session_load_restored": true,
+    "cross_reload_restored": true,
+    "reload_mechanism": "server_save_new_run",
+    "scene_before_save": "序章教室，台词：「……早上好。」",
+    "scene_after_advance": "推进 5 句后切换至走廊场景",
+    "scene_after_load": "精准恢复至序章教室与原台词",
+    "notes": "游戏内存档触发平台同步，新建 Run 读档后画面与台词完全一致。"
+  },
+  "errors": {
+    "severity": "none",
+    "console_error_count": 0,
+    "page_error_count": 0,
+    "http_error_count": 0,
+    "request_failed_count": 0,
+    "engine_exceptions": [],
+    "missing_plugins_or_assets": [],
+    "font_warnings": [],
+    "console_errors": [],
+    "http_errors": [],
+    "dialogs": []
+  },
+  "screenshots": {
+    "boot": "/abs/path/01_boot.webp",
+    "dialogue": "/abs/path/02_dialogue.webp",
+    "before_save": "/abs/path/03_before_save.webp",
+    "after_advance": "/abs/path/04_after_advance.webp",
+    "after_load": "/abs/path/05_after_load.webp"
+  }
+}
+```
+
+## 2. 状态枚举约定
+
+- **`overall_status`**：
+  - `pass`：`boot_screen=pass`、`text_render=pass`、`save_load=pass`、`patch_mount ∈ {pass, n/a}`，且 `errors.severity ∈ {none, minor}`。
+  - `partial`：可进入游玩，但存在非致命缺陷（如外挂 Hook DLL 补丁未生效而以原版语言运行、轻微排版/视觉瑕疵、仅会话内读档成功但平台同步未触发、帧率异常偏低等）。
+  - `fail`：无法启动（崩溃、黑屏、卡死、脚本异常）、文本不可读/严重乱码，或存读档彻底失败/损坏。
+  - `blocked`：PFB 导入/规范化阶段即失败，未能进入运行环节。
+- **单项检查 `status`**：`pass` | `partial` | `fail` | `n/a` | `blocked`。
+- **`errors.severity`**：`none` | `minor`（无感告警） | `major`（影响画面/功能的可见报错） | `fatal`（崩溃/阻断启动）。
+
+## 3. `playtest_ctl.mjs act` 支持的交互步骤（`--steps`）
+
+| `op` | 参数示例 | 说明 |
+|---|---|---|
+| `click` / `dblclick` | `{"op":"click","x":0.5,"y":0.7}` | 左键/双击画布归一化坐标 `(0..1, 0..1)`（加 `"px":true` 表示视口像素坐标） |
+| `rclick` | `{"op":"rclick","x":0.5,"y":0.5}` | 右键画布（常用于唤出系统/存读档菜单或取消子菜单） |
+| `move` | `{"op":"move","x":0.5,"y":0.95}` | 移动指针（唤出自动隐藏的底部/侧边 HUD 工具栏） |
+| `key` | `{"op":"key","key":"Enter","repeat":3,"intervalMs":400}` | 聚焦画布后按键（支持 `holdMs` 长按） |
+| `advance` | `{"op":"advance","count":5,"intervalMs":450,"mode":"click"}` | 连续推进对话（`mode`: `"click"` \| `"enter"` \| `"space"`） |
+| `wait` | `{"op":"wait","ms":2000}` | 等待指定毫秒 |
+| `shot` | `{"op":"shot","name":"02_dialogue","fullPage":false}` | 截画布 PNG → 转质量 90 WebP（`preferred_path`）+ 亮度/黑屏检测 |
+| `fps` | `{"op":"fps","durationMs":2500}` | 在游戏 iframe 内采样真实 `rAF` 帧率（`avg`/`min`/`max`、帧耗时、GPU 渲染器） |
+| `dialog_mode` | `{"op":"dialog_mode","mode":"accept"}` | 设置原生 `alert`/`confirm` 处理策略（`"accept"` \| `"dismiss"`） |
+| `sync_save` | `{"op":"sync_save"}` | 唤出 Retrom 顶部工具栏并点击 `同步存档` / `创建存档` |
+| `restore_preview` | `{"op":"restore_preview"}` | `review` 模式下点击 `恢复预览存档` 并等待核心全新重启 |
+| `reload_save` | `{"op":"reload_save"}` | `play` 模式下以最新服务端存档新建 Run 并重新启动验证跨重载恢复 |
+| `state` | `{"op":"state"}` | 导出当前 Retrom UI、iframe/canvas 信息与累计诊断日志 |
