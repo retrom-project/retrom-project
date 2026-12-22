@@ -1194,3 +1194,310 @@ export function buildInitProbeScript() {
   };
 })();`;
 }
+
+
+/**
+ * Parse --shots argument ("label:path,label2:path2" or array of specs) into [{ label, path }].
+ */
+export function parseShotSpecs(raw) {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item, idx) => {
+        if (typeof item === 'string') {
+          const parsed = parseShotSpecs(item);
+          return parsed[0] || null;
+        }
+        if (item && typeof item === 'object' && item.path) {
+          return {
+            label: String(item.label || `shot_${idx + 1}`),
+            path: String(item.path),
+          };
+        }
+        return null;
+      })
+      .filter(Boolean);
+  }
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  return text
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part, idx) => {
+      const colonIdx = part.indexOf(':');
+      // Only treat prefix before ':' as label if it looks like a label (no path separator and >1 char)
+      if (colonIdx > 1 && !part.slice(0, colonIdx).includes('/') && !part.slice(0, colonIdx).includes('\\')) {
+        return {
+          label: part.slice(0, colonIdx).trim(),
+          path: part.slice(colonIdx + 1).trim(),
+        };
+      }
+      const base = part.split(/[\\/]/).pop() || `shot_${idx + 1}`;
+      return {
+        label: base.replace(/\.(?:webp|png|jpe?g)$/i, ''),
+        path: part,
+      };
+    })
+    .filter((item) => Boolean(item.path));
+}
+
+/**
+ * Classify a game's sweep / recipe telemetry into CLEAN | WARN_NEEDS_REVIEW | FAIL
+ * with concise human- and LLM-readable reasons[].
+ */
+export function classifyTriageResult(result = {}) {
+  const reasons = [];
+  let verdict = 'CLEAN';
+  const escalate = (level, reason) => {
+    if (reason && !reasons.includes(reason)) reasons.push(reason);
+    if (level === 'FAIL') verdict = 'FAIL';
+    else if (level === 'WARN_NEEDS_REVIEW' && verdict !== 'FAIL') verdict = 'WARN_NEEDS_REVIEW';
+  };
+
+  const open = result.open || {};
+  const bootProbe = result.bootProbe || open.bootProbe || {};
+  const stress = result.stress || result.stressClick || null;
+  const audit = result.visualAudit || result.audit || stress?.afterVisualAudit || null;
+  const diag = result.telemetry || open.telemetry || {};
+  const audio = result.audioHealth || open.audioHealth || {};
+  const longTasks = result.longTasks || open.longTasks || {};
+
+  // Hard FAIL conditions
+  if (result.error) {
+    escalate('FAIL', `runner_error:${String(result.error).slice(0, 120)}`);
+  }
+  if (open.ok === false || (open.bootStatus && open.bootStatus !== 'running')) {
+    escalate('FAIL', `boot_${open.bootStatus || 'failed'}${open.bootError ? `:${String(open.bootError).slice(0, 100)}` : ''}`);
+  }
+  if ((diag.pageErrorCount || 0) > 0) {
+    escalate('FAIL', `page_errors:${diag.pageErrorCount}`);
+  }
+  if (audit?.ok) {
+    if (audit.isAllBlack) escalate('FAIL', 'visual:all_black_frame');
+    if (audit.isAllWhite) escalate('FAIL', 'visual:all_white_frame');
+    if (audit.blackSceneLitBottom) escalate('FAIL', 'visual:black_scene_lit_bottom');
+  }
+  if (stress) {
+    if (stress.ok === false) escalate('FAIL', 'stress_click_failed');
+    if (stress.blackSceneStuckTextbox) escalate('FAIL', 'stress:black_scene_stuck_textbox');
+    if (stress.frozenUnresponsive) escalate('FAIL', 'stress:frozen_unresponsive');
+  }
+
+  // WARN_NEEDS_REVIEW conditions
+  if (bootProbe.starvationWarning) {
+    escalate('WARN_NEEDS_REVIEW', `boot_starvation:maxLT=${bootProbe.maxLongTaskMs ?? longTasks.maxLongTaskMs ?? '?'}ms`);
+  }
+  if ((diag.consoleErrorCount || 0) > 0) {
+    escalate('WARN_NEEDS_REVIEW', `console_errors:${diag.consoleErrorCount}`);
+  }
+  if ((diag.gpuValidationWarningCount || 0) > 0) {
+    escalate('WARN_NEEDS_REVIEW', `gpu_warnings:${diag.gpuValidationWarningCount}`);
+  }
+  if ((diag.httpErrorCount || 0) > 0) {
+    escalate('WARN_NEEDS_REVIEW', `http_errors:${diag.httpErrorCount}`);
+  }
+  if (audio.audioWarning) {
+    escalate(
+      'WARN_NEEDS_REVIEW',
+      `audio_warning:pastDue=${audio.pastDueStarts || 0},decodeErr=${audio.decodeErrors || 0}`,
+    );
+  }
+  if (audit?.ok && Array.isArray(audit.warnings)) {
+    for (const w of audit.warnings) {
+      if (!w?.code) continue;
+      if (['all_black_frame', 'all_white_frame', 'black_scene_lit_bottom'].includes(w.code)) continue;
+      escalate('WARN_NEEDS_REVIEW', `visual:${w.code}`);
+    }
+  }
+  if (stress?.fps && typeof stress.fps.avg === 'number' && stress.fps.avg > 0 && stress.fps.avg < 20) {
+    escalate('WARN_NEEDS_REVIEW', `low_stress_fps:${stress.fps.avg}`);
+  }
+
+  const metrics = {
+    bootStatus: open.bootStatus ?? (open.ok ? 'running' : 'unknown'),
+    bootMs: open.bootMs ?? null,
+    bootFpsAvg: open.fps?.avg_fps ?? null,
+    stressFpsAvg: stress?.fps?.avg ?? null,
+    stressFpsMin: stress?.fps?.min ?? null,
+    maxLongTaskMs: longTasks.maxLongTaskMs ?? bootProbe.maxLongTaskMs ?? null,
+    toolbarClicks: bootProbe.toolbarClicksOkTotal ?? null,
+    toolbarMedianMs: bootProbe.toolbarMedianMs ?? null,
+    audioState: audio.contextState ?? null,
+    audioPastDue: audio.pastDueStarts ?? 0,
+    consoleErrors: diag.consoleErrorCount ?? 0,
+    pageErrors: diag.pageErrorCount ?? 0,
+    gpuWarnings: diag.gpuValidationWarningCount ?? 0,
+    visualWarnings: Array.isArray(audit?.warnings) ? audit.warnings.map((w) => w.code) : [],
+  };
+
+  return {
+    verdict,
+    reasons,
+    metrics,
+  };
+}
+
+/**
+ * Slim verbose daemon/CLI JSON down to <= ~25 lines of high-signal verdicts, metrics,
+ * warnings, and artifact paths so stdout never bloats LLM context.
+ */
+export function summarizeCliOutput(cmd, data, options = {}) {
+  const detailPath = options.detailPath || null;
+  if (!data || typeof data !== 'object') return data;
+
+  const baseMeta = detailPath ? { detail_json: detailPath } : {};
+
+  if (cmd === 'contact-sheet') {
+    return {
+      ok: data.ok,
+      contact_sheet: data.contact_sheet || null,
+      width: data.width ?? null,
+      height: data.height ?? null,
+      bytes: data.bytes ?? null,
+      tileCount: data.tileCount ?? 0,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'run-recipe') {
+    const triage = data.triage || classifyTriageResult(data);
+    return {
+      ok: Boolean(data.ok),
+      gameId: data.gameId || null,
+      verdict: triage.verdict,
+      reasons: triage.reasons,
+      metrics: triage.metrics,
+      contact_sheet: data.contact_sheet || null,
+      screenshots: data.screenshots || [],
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'open' || cmd === 'boot-probe') {
+    const open = cmd === 'boot-probe' && data.open ? data.open : data;
+    const bp = open.bootProbe || data;
+    const diag = open.telemetry || data.telemetry || {};
+    return {
+      ok: Boolean(data.ok),
+      bootStatus: open.bootStatus ?? data.bootStatus ?? null,
+      bootError: open.bootError ?? null,
+      bootMs: open.bootMs ?? data.bootMs ?? null,
+      purpose: open.purpose ?? null,
+      coreId: open.coreId ?? null,
+      gpu: open.gpu?.gpuMode ?? data.gpu?.gpuMode ?? null,
+      isSwiftShader: open.gpu?.isSwiftShader ?? data.gpu?.isSwiftShader ?? null,
+      fpsAvg: open.fps?.avg_fps ?? null,
+      maxLongTaskMs: bp.maxLongTaskMs ?? open.longTasks?.maxLongTaskMs ?? null,
+      toolbarClicks: bp.toolbarClicksOkTotal ?? null,
+      toolbarMedianMs: bp.toolbarMedianMs ?? null,
+      starvationWarning: Boolean(bp.starvationWarning),
+      audioState: open.audioHealth?.contextState ?? data.audioHealth?.contextState ?? null,
+      audioPastDue: open.audioHealth?.pastDueStarts ?? data.audioHealth?.pastDueStarts ?? 0,
+      consoleErrors: diag.consoleErrorCount ?? 0,
+      pageErrors: diag.pageErrorCount ?? 0,
+      gpuWarnings: diag.gpuValidationWarningCount ?? 0,
+      preferred_path: open.screenshot?.preferred_path ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'stress-click') {
+    return {
+      ok: Boolean(data.ok),
+      clicksSent: data.clicksSent ?? 0,
+      fps: data.fps
+        ? { avg: data.fps.avg, min: data.fps.min, p95: data.fps.p95, maxFrameMs: data.fps.maxFrameMs, hitchesOver50ms: data.fps.hitchesOver50ms }
+        : null,
+      uniqueHashes: data.canvasFrameDelta?.uniqueHashes ?? 0,
+      blackSceneStuckTextbox: Boolean(data.blackSceneStuckTextbox),
+      frozenUnresponsive: Boolean(data.frozenUnresponsive),
+      longTasksDelta: data.longTasksDelta ?? null,
+      newConsoleErrors: data.newConsoleErrors ?? 0,
+      newPageErrors: data.newPageErrors ?? 0,
+      newGpuWarnings: data.newGpuValidationWarnings ?? 0,
+      preferred_path: data.screenshot?.preferred_path ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'visual-audit') {
+    return {
+      ok: Boolean(data.ok),
+      source: data.source ?? null,
+      lumaMean: data.lumaMean ?? null,
+      upperLumaMean: data.upperLumaMean ?? null,
+      lowerLumaMean: data.lowerLumaMean ?? null,
+      isAllBlack: Boolean(data.isAllBlack),
+      isAllWhite: Boolean(data.isAllWhite),
+      isLowVariance: Boolean(data.isLowVariance),
+      blackSceneLitBottom: Boolean(data.blackSceneLitBottom),
+      warnings: Array.isArray(data.warnings) ? data.warnings.map((w) => ({ code: w.code, severity: w.severity, reason: w.reason })) : [],
+      preferred_path: data.screenshot?.preferred_path ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'health' || cmd === 'logs' || cmd === 'state' || cmd === 'status') {
+    const diag = data.telemetry || {};
+    return {
+      ok: data.ok ?? true,
+      currentGameId: data.currentGameId ?? null,
+      gpu: data.gpu?.gpuMode ?? data.gpu_mode ?? null,
+      isSwiftShader: data.gpu?.isSwiftShader ?? data.isSwiftShader ?? null,
+      fallbackReason: data.gpu?.fallbackReason ?? data.fallback_reason ?? null,
+      maxLongTaskMs: data.longTasks?.maxLongTaskMs ?? null,
+      starvationWarning: Boolean(data.longTasks?.starvationWarning),
+      audioState: data.audioHealth?.contextState ?? null,
+      audioStarts: data.audioHealth?.totalStarts ?? 0,
+      audioPastDue: data.audioHealth?.pastDueStarts ?? 0,
+      audioWarning: Boolean(data.audioHealth?.audioWarning),
+      consoleErrors: diag.consoleErrorCount ?? 0,
+      consoleWarnings: diag.consoleWarningCount ?? 0,
+      pageErrors: diag.pageErrorCount ?? 0,
+      gpuWarnings: data.gpuValidationWarningCount ?? diag.gpuValidationWarningCount ?? 0,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'act') {
+    const shots = (data.results || [])
+      .map((r) => r.shot?.preferred_path || r.audit?.screenshot?.preferred_path || r.stress?.screenshot?.preferred_path)
+      .filter(Boolean);
+    const diag = data.telemetry || {};
+    return {
+      ok: Boolean(data.ok),
+      stepsExecuted: Array.isArray(data.results) ? data.results.length : 0,
+      screenshots: shots,
+      consoleErrors: diag.consoleErrorCount ?? 0,
+      pageErrors: diag.pageErrorCount ?? 0,
+      gpuWarnings: diag.gpuValidationWarningCount ?? 0,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'shot') {
+    return {
+      name: data.name ?? null,
+      preferred_path: data.preferred_path ?? null,
+      width: data.width ?? null,
+      height: data.height ?? null,
+      luma_mean: data.luma_mean ?? null,
+      is_black_screen: data.is_black_screen ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'info') {
+    return {
+      gameId: data.game?.id ?? null,
+      title: data.game?.title ?? null,
+      status: data.game?.status ?? null,
+      platformId: data.game?.platformId ?? null,
+      launches: Array.isArray(data.launches?.items) ? data.launches.items.map((i) => ({ id: i.id, label: i.label })) : [],
+      savesCount: Array.isArray(data.saves?.items) ? data.saves.items.length : 0,
+      ...baseMeta,
+    };
+  }
+
+  return { ...data, ...baseMeta };
+}

@@ -18,6 +18,9 @@ import {
   evaluateStressClickSamples,
   computeVisualAuditFromRgba,
   buildInitProbeScript,
+  parseShotSpecs,
+  classifyTriageResult,
+  summarizeCliOutput,
 } from './probe_helpers.mjs';
 import {
   readZipCentralDirectory,
@@ -33,7 +36,14 @@ import {
   buildOpenPayload,
   buildStressClickPayload,
   buildVisualAuditPayload,
+  buildContactSheetPayload,
+  buildRecipePayload,
 } from './playtest_ctl.mjs';
+import {
+  parseArgs as parseSweepArgs,
+  loadSweepTargets,
+  formatSummaryTable,
+} from './batch_sweep.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -724,13 +734,178 @@ test('playtest_ctl.mjs parseArgs and payload builders handle all new and legacy 
   assert.equal(preflightParsed.flags.out, '/tmp/out.json');
 });
 
-test('playtest_ctl.mjs and preflight_scan.mjs --help exit cleanly with 0', async () => {
+test('playtest_ctl.mjs, preflight_scan.mjs, and batch_sweep.mjs --help exit cleanly with 0', async () => {
   const ctlHelp = await execFileAsync(process.execPath, [path.join(__dirname, 'playtest_ctl.mjs'), '--help']);
   assert.ok(ctlHelp.stdout.includes('boot-probe'));
   assert.ok(ctlHelp.stdout.includes('stress-click'));
   assert.ok(ctlHelp.stdout.includes('visual-audit'));
+  assert.ok(ctlHelp.stdout.includes('contact-sheet'));
+  assert.ok(ctlHelp.stdout.includes('run-recipe'));
+  assert.ok(ctlHelp.stdout.includes('--compact'));
+  assert.ok(ctlHelp.stdout.includes('--full'));
 
   const preHelp = await execFileAsync(process.execPath, [path.join(__dirname, 'preflight_scan.mjs'), '--help']);
   assert.ok(preHelp.stdout.includes('--core-repo'));
   assert.ok(preHelp.stdout.includes('Feature Coverage Matrix'));
+
+  const sweepHelp = await execFileAsync(process.execPath, [path.join(__dirname, 'batch_sweep.mjs'), '--help']);
+  assert.ok(sweepHelp.stdout.includes('--manifest'));
+  assert.ok(sweepHelp.stdout.includes('--game-ids'));
+  assert.ok(sweepHelp.stdout.includes('--raw-dir'));
+});
+
+// ---------------------------------------------------------------------------
+// 6. Cost-optimization helpers: contact-sheet, run-recipe, compact output, batch_sweep triage
+// ---------------------------------------------------------------------------
+
+test('parseShotSpecs and buildContactSheetPayload parse labeled and unlabeled shot lists', () => {
+  const specs = parseShotSpecs('01_boot:/tmp/a.webp, /tmp/02_play.webp, 03_stress:/tmp/c.png');
+  assert.equal(specs.length, 3);
+  assert.deepEqual(specs[0], { label: '01_boot', path: '/tmp/a.webp' });
+  assert.deepEqual(specs[1], { label: '02_play', path: '/tmp/02_play.webp' });
+  assert.deepEqual(specs[2], { label: '03_stress', path: '/tmp/c.png' });
+
+  const parsed = parseCtlArgs([
+    'contact-sheet', '--shots', '01_boot:/tmp/a.webp,02_play:/tmp/b.webp',
+    '--out', '/tmp/sheet.webp', '--quality', '0.85',
+  ]);
+  const payload = buildContactSheetPayload(parsed.flags);
+  assert.equal(payload.shots.length, 2);
+  assert.equal(payload.outPath, path.resolve('/tmp/sheet.webp'));
+  assert.equal(payload.quality, 0.85);
+});
+
+test('buildRecipePayload supports inline JSON, recipe file, and CLI flag overrides', async () => {
+  const inline = parseCtlArgs([
+    'run-recipe', '--game-id', 'g9', '--out-dir', '/tmp/r9', '--close-after',
+    '--recipe', '{"steps":[{"op":"wait","ms":100}],"stressClick":{"count":10}}',
+  ]);
+  const p1 = buildRecipePayload(inline.flags);
+  assert.equal(p1.gameId, 'g9');
+  assert.equal(p1.outDir, '/tmp/r9');
+  assert.equal(p1.closeAfter, true);
+  assert.equal(p1.steps.length, 1);
+  assert.equal(p1.stressClick.count, 10);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'retrom-recipe-test-'));
+  try {
+    const recipeFile = path.join(tmpDir, 'recipe.json');
+    await fsp.writeFile(recipeFile, JSON.stringify({
+      gameId: 'g-file',
+      probeToolbar: true,
+      steps: [{ op: 'click', x: 0.5, y: 0.5 }],
+    }));
+    const fromFile = parseCtlArgs(['run-recipe', '--recipe', recipeFile, '--settle', '1500']);
+    const p2 = buildRecipePayload(fromFile.flags);
+    assert.equal(p2.gameId, 'g-file');
+    assert.equal(p2.probeToolbar, true);
+    assert.equal(p2.settleMs, 1500);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('classifyTriageResult accurately categorizes CLEAN, WARN_NEEDS_REVIEW, and FAIL', () => {
+  const clean = classifyTriageResult({
+    open: { ok: true, bootStatus: 'running', bootMs: 3200, fps: { avg_fps: 59.5 }, bootProbe: { maxLongTaskMs: 120, starvationWarning: false } },
+    stress: { ok: true, fps: { avg: 58.1, min: 52.0 }, blackSceneStuckTextbox: false, frozenUnresponsive: false },
+    visualAudit: { ok: true, isAllBlack: false, isAllWhite: false, blackSceneLitBottom: false, warnings: [] },
+    audioHealth: { contextState: 'running', pastDueStarts: 0, decodeErrors: 0, audioWarning: false },
+    telemetry: { consoleErrorCount: 0, pageErrorCount: 0, gpuValidationWarningCount: 0, httpErrorCount: 0 },
+  });
+  assert.equal(clean.verdict, 'CLEAN');
+  assert.equal(clean.reasons.length, 0);
+
+  const warn = classifyTriageResult({
+    open: { ok: true, bootStatus: 'running', bootMs: 8200, bootProbe: { maxLongTaskMs: 740, starvationWarning: true } },
+    stress: { ok: true, fps: { avg: 14.5, min: 9.0 }, blackSceneStuckTextbox: false, frozenUnresponsive: false },
+    visualAudit: { ok: true, warnings: [{ code: 'empty_choice_box_candidate' }] },
+    audioHealth: { contextState: 'running', pastDueStarts: 2, decodeErrors: 0, audioWarning: true },
+    telemetry: { consoleErrorCount: 1, pageErrorCount: 0, gpuValidationWarningCount: 0, httpErrorCount: 0 },
+  });
+  assert.equal(warn.verdict, 'WARN_NEEDS_REVIEW');
+  assert.ok(warn.reasons.some((r) => r.startsWith('boot_starvation')));
+  assert.ok(warn.reasons.some((r) => r.startsWith('audio_warning')));
+  assert.ok(warn.reasons.includes('visual:empty_choice_box_candidate'));
+  assert.ok(warn.reasons.some((r) => r.startsWith('low_stress_fps')));
+
+  const fail = classifyTriageResult({
+    open: { ok: false, bootStatus: 'timeout', bootError: 'Timed out' },
+    telemetry: { pageErrorCount: 1 },
+  });
+  assert.equal(fail.verdict, 'FAIL');
+  assert.ok(fail.reasons.some((r) => r.startsWith('boot_timeout')));
+  assert.ok(fail.reasons.includes('page_errors:1'));
+});
+
+test('summarizeCliOutput keeps stdout compact (<= 25 lines) and preserves key verdicts & paths', () => {
+  const verboseOpen = {
+    ok: true,
+    bootStatus: 'running',
+    bootMs: 4100,
+    purpose: 'play',
+    coreId: 'catsystem2_web',
+    gpu: { gpuMode: 'egl', isSwiftShader: false },
+    fps: { avg_fps: 60.0 },
+    bootProbe: { maxLongTaskMs: 110, toolbarClicksOkTotal: '2/2', toolbarMedianMs: 45, starvationWarning: false, toolbarSamples: Array(20).fill({}) },
+    longTasks: { maxLongTaskMs: 110, recentEntries: Array(150).fill({ id: 1, duration: 55 }) },
+    audioHealth: { contextState: 'running', pastDueStarts: 0 },
+    screenshot: { preferred_path: '/tmp/01_boot.webp' },
+    telemetry: { consoleErrorCount: 0, pageErrorCount: 0, gpuValidationWarningCount: 0, engineHighlights: Array(60).fill({}) },
+  };
+  const compactOpen = summarizeCliOutput('open', verboseOpen, { detailPath: '/tmp/01_boot.json' });
+  const lines = JSON.stringify(compactOpen, null, 2).split('\n');
+  assert.ok(lines.length <= 25, `Expected <= 25 lines, got ${lines.length}`);
+  assert.equal(compactOpen.preferred_path, '/tmp/01_boot.webp');
+  assert.equal(compactOpen.detail_json, '/tmp/01_boot.json');
+  assert.equal(compactOpen.longTasks, undefined);
+
+  const compactRecipe = summarizeCliOutput('run-recipe', {
+    ok: true,
+    gameId: 'g1',
+    contact_sheet: '/tmp/contact_sheet.webp',
+    triage: { verdict: 'CLEAN', reasons: [], metrics: { bootMs: 3000, stressFpsAvg: 60 } },
+    screenshots: [{ label: '01_boot', path: '/tmp/01_boot.webp' }],
+  }, { detailPath: '/tmp/recipe_result.json' });
+  assert.equal(compactRecipe.verdict, 'CLEAN');
+  assert.equal(compactRecipe.contact_sheet, '/tmp/contact_sheet.webp');
+  assert.equal(compactRecipe.detail_json, '/tmp/recipe_result.json');
+});
+
+test('batch_sweep.mjs loadSweepTargets, parseArgs, and formatSummaryTable work cleanly', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'retrom-sweep-test-'));
+  try {
+    const manifestPath = path.join(tmpDir, 'manifest.json');
+    await fsp.writeFile(manifestPath, JSON.stringify({
+      games: [
+        { game_id: 'g1', title: 'Game One', import_status: 'ok' },
+        { game_id: 'g2', title: 'Game Two', import_status: 'failed' },
+        { game_id: 'g3', title: 'Game Three', import_status: 'published' },
+      ],
+    }));
+    const targets = loadSweepTargets({ manifestPath });
+    assert.equal(targets.length, 2);
+    assert.deepEqual(targets.map((t) => t.gameId), ['g1', 'g3']);
+
+    const csvTargets = loadSweepTargets({ gameIdsCsv: 'a1, a2, a3', limit: 2 });
+    assert.deepEqual(csvTargets.map((t) => t.gameId), ['a1', 'a2']);
+
+    const flags = parseSweepArgs(['--manifest', manifestPath, '--skip-stress', '--boot-timeout', '30000']);
+    assert.equal(flags['skip-stress'], true);
+    assert.equal(flags['boot-timeout'], '30000');
+
+    const table = formatSummaryTable({
+      totalGames: 2,
+      counts: { CLEAN: 1, WARN_NEEDS_REVIEW: 1, FAIL: 0 },
+      triagePath: '/tmp/triage.json',
+      games: [
+        { gameId: 'g1', verdict: 'CLEAN', reasons: [], metrics: { bootMs: 3100, bootFpsAvg: 60, stressFpsAvg: 58, maxLongTaskMs: 120 } },
+        { gameId: 'g3', verdict: 'WARN_NEEDS_REVIEW', reasons: ['audio_warning:pastDue=1,decodeErr=0'], metrics: { bootMs: 4200, bootFpsAvg: 55, stressFpsAvg: 48, maxLongTaskMs: 610 } },
+      ],
+    });
+    assert.ok(table.includes('CLEAN=1 WARN=1 FAIL=0'));
+    assert.ok(table.includes('WARN_NEEDS_REVIEW'));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });

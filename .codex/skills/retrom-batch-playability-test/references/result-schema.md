@@ -141,6 +141,7 @@
     ]
   },
   "screenshots": {
+    "contact_sheet": "/abs/path/contact_sheet.webp",
     "boot": "/abs/path/01_boot.webp",
     "dialogue": "/abs/path/02_dialogue.webp",
     "before_save": "/abs/path/03_before_save.webp",
@@ -195,4 +196,13 @@
 | `playtest_ctl.mjs boot-probe` | `--session <f> [--game-id <id>] [--probe-interval 800]` | Probe A：装载期主线程 LongTask 饿死与顶部 `调试信息` 按钮响应延迟检测 |
 | `playtest_ctl.mjs stress-click` | `--session <f> --count 25 --interval 180 [--menu-toggle]` | Probe B：高频连点压测、`rAF` 帧率/卡顿帧、`blackSceneStuckTextbox` 与无响应检测 |
 | `playtest_ctl.mjs visual-audit` | `--session <f> [--max-width 320] [--shot-name <label>]` | Probe D：Canvas 2D / compositor 视觉不变量巡检与保守 `warnings[]` 输出 |
-| `playtest_ctl.mjs health` / `logs` | `--session <f>` | Probe C：输出 GPU/SwiftShader 身份、`gpuValidationWarnings`、`longTasks` 与 `audioHealth` |
+| `playtest_ctl.mjs health` / `logs` | `--session <f> [--compact] [--out <json>]` | Probe C：输出 GPU/SwiftShader 身份、`gpuValidationWarnings`、`longTasks` 与 `audioHealth` |
+| `playtest_ctl.mjs contact-sheet` | `--session <f> --shots "01_boot:a.webp,..." --out sheet.webp` | 零外部依赖合成 1600×900 2×2 带标签 WebP 拼图，供 L1 视觉初审 |
+| `playtest_ctl.mjs run-recipe` | `--session <f> --game-id <id> --out-dir <dir> --recipe '<json\|file>'` | 单调用复合配方：执行 `open`/`boot-probe` + `steps` + `stress-click` + `visual-audit` + `health` + `contact_sheet.webp`，stdout 输出精简摘要 |
+| `batch_sweep.mjs` | `--manifest <json> --base-url <url> --user <u> --pass <p> --out-dir <dir> [--raw-dir <zips>]` | L0 零 Token 全自动批量普查，输出 `<out-dir>/triage.json`（`CLEAN`/`WARN_NEEDS_REVIEW`/`FAIL`）与每款 `contact_sheet.webp` |
+
+## 5. `triage.json`（L0 `batch_sweep.mjs` 产出）分级契约
+
+- **`CLEAN`**：正常启动、0 `pageErrors`、0 `consoleErrors`、0 `gpuWarnings`、0 `audioWarning`、0 `visualAudit` 告警且未触发启动饿死或连点卡死；L1 只需用 `MediaResolution: "medium"` 快速扫一眼 `contact_sheet.webp` 并补测存读档即可。
+- **`WARN_NEEDS_REVIEW`**：可启动但存在非致命告警（如 `boot_starvation`、`audio_warning`、`console_errors`、`gpu_warnings`、`low_stress_fps`、`visual:empty_choice_box_candidate` 等）；L1 需放大对应原始 `.webp` 与 `detail.json` 复核。
+- **`FAIL`**：启动失败/超时、出现 `page_errors`、全黑/全白/`black_scene_lit_bottom` 或连点黑屏/无响应；直接纳入 Phase 3 根因归类。

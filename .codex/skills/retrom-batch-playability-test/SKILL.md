@@ -24,6 +24,21 @@ Phase 1: 隔离 PFB 建环与批量导入（完整记录导入/规范化失败�
 - **严禁按游戏特例硬编码**：Phase 4 所有修复必须遵循引擎与格式通用性，严禁按游戏标题、目录名、文件名或内容摘要写白名单；涉及补丁覆盖层时遵循 [retrom-patch-overlay](../retrom-patch-overlay/SKILL.md) 与 [retrom-package-storage](../retrom-package-storage/SKILL.md)。
 - **原始素材只读与临时文件隔离**：原始游戏包目录仅只读挂载或扫描，绝不修改或移动；所有测试结果 JSON、截图与会话文件均放入忽略目录或临时 scratch 目录，不进入任何 Git 仓库。
 
+## 成本与 Token 纪律（三层路由 + 批处理重置卫生）
+
+大规模批量可玩性验证必须遵循 **L0 → L1 → L2 三层执行与模型路由**，把大模型上下文与推理预算集中在真正需要视觉判断与根因修复的环节：
+
+1. **L0（$0 / 0 Token · 全自动无人值守普查）**：
+   - 使用 [scripts/preflight_scan.mjs](./scripts/preflight_scan.mjs) + [scripts/batch_sweep.mjs](./scripts/batch_sweep.mjs) 在无任何 LLM 调用的情况下批量完成预扫描、装载期 LongTask/工具栏响应（Probe A）、自动跳过 Logo/OP、连点压测（Probe B）、视觉不变量巡检（Probe D）、GPU/Audio 健康采集（Probe C）并生成 `triage.json` 与每款 1 张 `1600×900` 2×2 `contact_sheet.webp`。
+2. **L1（低成本视觉分诊与交互式存读档验证）**：
+   - 将 L0 产出的 `triage.json` 与 `contact_sheet.webp` 切片交给短生命周期子 Agent，优先选用高性价比强视觉轻量模型——**`Gemini Helium (Low/Medium)`**（`gemini-helium-low` / `gemini-helium-medium`，成本约 Neon 一半且具备强 UI/视觉识别精度；无 Helium 时回退 `flash`）。
+   - **先粗看拼图再按需放大**：每款游戏先以 **`MediaResolution: "medium"`** 读取 **1 张 `contact_sheet.webp`** 确认 4 个关键阶段；仅当出现 `WARN_NEEDS_REVIEW` / `FAIL` 或疑似文字/排版/渲染缺陷时，才以 `high` 分辨率放大查看单张原始 `.webp` 截图。
+   - **合并指令与精简 stdout**：交互式补测与存读档验证优先使用 `playtest_ctl.mjs run-recipe` 或 `--compact` / `--out <file>`，让完整日志落盘 JSON、stdout 保持在 `<= ~25` 行核心摘要，避免冗长数组污染上下文。
+3. **L2（旗舰推理模型 · Phase 3/4 根因分析与通用修复）**：
+   - 仅在汇总归因、反汇编/源码定位以及实施核心/runtime/宿主通用修复时动用旗舰推理模型（如 `Gemini Neon (High)` / `pro`）。
+4. **批处理重置卫生（Batch-and-Reset Worker Hygiene）**：
+   - 每个交互式测试/视觉分诊子 Agent 严格限制处理 **3–5 款游戏（或上下文约 80K–100K tokens）**，完成后立即收尾汇报并销毁会话，由全新子 Agent 接手下一批切片；**严禁复用单个不断膨胀的长上下文 Agent 跨多轮持续测试**。
+
 ---
 
 ## Phase 1：隔离 PFB 建环与批量导入
@@ -44,20 +59,25 @@ Phase 1: 隔离 PFB 建环与批量导入（完整记录导入/规范化失败�
 ### 1. 可复用跨核心 Playwright 驱动脚本
 
 本 skill 提供基于 [retrom-playwright-browser](../retrom-playwright-browser/SKILL.md)（自动启用宿主机 GPU `ANGLE/EGL` 硬解，无 GPU 时无缝回退 SwiftShader）的通用脚本：
-- [scripts/playtest_session.mjs](./scripts/playtest_session.mjs)：单 Worker 持久热浏览器会话守护进程（绑定独立 `127.0.0.1:0` 随机端口与 `--session` 文件，多 Worker 并发安全；内置同源静态 JSON 辅助页 `apiPage`；**自动注入 `addInitScript` 探针**从 `t=0` 采集主线程 `LongTask` 分阶段统计、WebGL/WebGPU 渲染器身份与验证告警、`WebAudio` 只读健康指标，并按 `game.status` 切换 `play` / `review`）。
-- [scripts/playtest_ctl.mjs](./scripts/playtest_ctl.mjs)：轻量 CLI 客户端（`health` / `info` / `set-launch` / `open` / `boot-probe` / `stress-click` / `visual-audit` / `act` / `fps` / `shot` / `sync-save` / `restore-preview` / `reload-save` / `state` / `logs` / `close` / `shutdown`）与单次独立模式 `oneshot`。
+- [scripts/batch_sweep.mjs](./scripts/batch_sweep.mjs)：**L0 零 Token 全自动批量普查 CLI**（自动托管 Chromium 会话启停与清理，可选前置 `preflight_scan.mjs`，逐款顺序执行 `info → boot-probe → 启发式跳过 Logo/OP → stress-click → visual-audit → health/logs → 2×2 contact_sheet.webp → close`，写出 `<out-dir>/<game-id>/detail.json` 与分级 `triage.json` 并在 stdout 仅输出精简汇总表）。
+- [scripts/playtest_session.mjs](./scripts/playtest_session.mjs)：单 Worker 持久热浏览器会话守护进程（绑定独立 `127.0.0.1:0` 随机端口与 `--session` 文件，多 Worker 并发安全；内置同源静态 JSON 辅助页 `apiPage`、零外部依赖 `2×2` WebP 拼图合成器 `/compose-sheet`、单调用复合配方 `/run-recipe`；**自动注入 `addInitScript` 探针**从 `t=0` 采集主线程 `LongTask` 分阶段统计、WebGL/WebGPU 渲染器身份与验证告警、`WebAudio` 只读健康指标，并按 `game.status` 切换 `play` / `review`）。
+- [scripts/playtest_ctl.mjs](./scripts/playtest_ctl.mjs)：轻量 CLI 客户端（`health` / `info` / `set-launch` / `open` / `boot-probe` / `stress-click` / `visual-audit` / `contact-sheet` / `run-recipe` / `act` / `fps` / `shot` / `sync-save` / `restore-preview` / `reload-save` / `state` / `logs` / `close` / `shutdown`）与单次独立模式 `oneshot`；支持 `--out <json>` / `--compact` 将冗长数据落盘并仅在 stdout 输出 `<= ~25` 行摘要（需要完整 JSON 时加 `--full`）。
 - [scripts/preflight_scan.mjs](./scripts/preflight_scan.mjs)：零依赖只读 ZIP Central Directory 预扫描与特性覆盖矩阵 CLI（Probe E）。
 
-标准单游戏执行链：`preflight_scan.mjs`（批次级一次） → `open`（含自动 LongTask/GPU/Audio 探针，首轮或大包建议带 `--probe-toolbar` 或用 `boot-probe`） → `act` 进入游玩 → `stress-click`（高频连点压力与黑屏/卡死检测） → `visual-audit`（视觉不变量巡检） → 存读档恢复验证 → `health` / `logs`。
+推荐两步执行链：**Step A（L0 零 Token 无人值守批量初筛）** `batch_sweep.mjs` 产出 `triage.json` + 每款 `contact_sheet.webp` → **Step B（L1 低成本短生命周期子 Agent）** 用 `Gemini Helium` 以 `medium` 分辨率审阅 `contact_sheet.webp`，对需交互式验证存读档或重点排查的游戏通过 `playtest_ctl.mjs run-recipe` / `act` + `sync-save` + `reload-save` 闭环复核。
 
 ```bash
 SCRIPTS="<retrom-project>/.codex/skills/retrom-batch-playability-test/scripts"
 SESS="/tmp/retrom_w1.json"   # 并发测试时每个 Worker 使用独立 session 文件
 
-# 0. 批次前预扫描 ZIP 目录结构与 0-覆盖盲区（无需解压）
-node "$SCRIPTS/preflight_scan.mjs" --dir "<zips-dir>" --core "<core-id>" --out "$OUT_DIR/preflight.json"
+# A. L0 零 Token 全自动批量普查（自动包含 preflight + 全部探针 + contact_sheet.webp + triage.json）
+node "$SCRIPTS/batch_sweep.mjs" \
+  --manifest "$WORK_DIR/pfb_games_manifest.json" \
+  --base-url "http://<pfb-id>.localhost:3000" --user "<admin-user>" --pass "<admin-pass>" \
+  --raw-dir "<zips-dir>" --core "<core-id>" --core-repo "<core-repo-path>" \
+  --out-dir "$WORK_DIR/sweep" --gpu auto
 
-# 1. 启动 Worker 常驻会话（每个 Worker 启动一次并复用整批游戏）
+# B. 交互式单游戏 / 定向补测（启动 Worker 常驻会话并复用 3-5 款切片）
 node "$SCRIPTS/playtest_session.mjs" \
   --session "$SESS" \
   --base-url "http://<pfb-id>.localhost:3000" \
@@ -65,33 +85,34 @@ node "$SCRIPTS/playtest_session.mjs" \
   --pass "<admin-pass>" \
   --gpu auto
 
-# 2. 查看游戏配置、启动方案（.retrom/launches）与存档状态
-node "$SCRIPTS/playtest_ctl.mjs" info --session "$SESS" --game-id "$GAME_ID"
+# B1. 单调用复合配方（一步完成 open/boot-probe + steps + stress-click + visual-audit + health + contact_sheet.webp）
+node "$SCRIPTS/playtest_ctl.mjs" run-recipe --session "$SESS" \
+  --game-id "$GAME_ID" --out-dir "$SHOTS_DIR" \
+  --recipe '{"probeToolbar":true,"steps":[{"op":"click","x":0.5,"y":0.72},{"op":"wait","ms":2000},{"op":"shot","name":"02_dialogue"}],"stressClick":{"count":25,"intervalMs":180,"menuToggle":true}}'
 
-# 3. 启动游戏、截首帧 WebP、测初始帧率（自动采集 LongTask / GPU / WebAudio；大包可用 --probe-toolbar 或 boot-probe 测装载期主线程卡死与工具栏响应）
-node "$SCRIPTS/playtest_ctl.mjs" open --session "$SESS" \
-  --game-id "$GAME_ID" --out-dir "$SHOTS_DIR" --boot-timeout 45000 --settle 3000 --fps-ms 2000 --probe-toolbar
-# 或独立调用 Probe A：
-# node "$SCRIPTS/playtest_ctl.mjs" boot-probe --session "$SESS" --game-id "$GAME_ID" --out-dir "$SHOTS_DIR"
-
-# 4. 视觉定位按钮后进入游玩（遇 HTML 姓名输入框时可用 {"op":"type","selector":"input","text":"Player","submit":true}，不抢占 canvas 焦点），执行高频连点压测（Probe B）与视觉不变量巡检（Probe D）
-node "$SCRIPTS/playtest_ctl.mjs" act --session "$SESS" --steps '[
+# B2. 或按需分步调用（加 --compact 或 --out <file> 控制 stdout 在 <=25 行内）
+node "$SCRIPTS/playtest_ctl.mjs" info --session "$SESS" --game-id "$GAME_ID" --compact
+node "$SCRIPTS/playtest_ctl.mjs" boot-probe --session "$SESS" --game-id "$GAME_ID" --out-dir "$SHOTS_DIR" --out "$SHOTS_DIR/01_boot.json"
+node "$SCRIPTS/playtest_ctl.mjs" act --session "$SESS" --compact --steps '[
   {"op":"click","x":0.50,"y":0.72},
   {"op":"wait","ms":2500},
   {"op":"shot","name":"02_dialogue"}
 ]'
 node "$SCRIPTS/playtest_ctl.mjs" stress-click --session "$SESS" \
-  --count 25 --interval 180 --x 0.5 --y 0.5 --menu-toggle --settle-ms 500
-node "$SCRIPTS/playtest_ctl.mjs" visual-audit --session "$SESS" --shot-name "02_audit"
+  --count 25 --interval 180 --x 0.5 --y 0.5 --menu-toggle --settle-ms 500 --out "$SHOTS_DIR/03_stress.json"
+node "$SCRIPTS/playtest_ctl.mjs" visual-audit --session "$SESS" --shot-name "04_audit" --out "$SHOTS_DIR/04_audit.json"
+node "$SCRIPTS/playtest_ctl.mjs" contact-sheet --session "$SESS" \
+  --shots "01_boot:$SHOTS_DIR/01_boot.webp,02_dialogue:$SHOTS_DIR/02_dialogue.webp,04_audit:$SHOTS_DIR/04_audit.webp" \
+  --out "$SHOTS_DIR/contact_sheet.webp"
 
-# 5. 游戏内存盘后同步并跨重载恢复验证
-node "$SCRIPTS/playtest_ctl.mjs" sync-save --session "$SESS"
-node "$SCRIPTS/playtest_ctl.mjs" reload-save --session "$SESS"      # published (play) 模式
+# B3. 游戏内存盘后同步并跨重载恢复验证
+node "$SCRIPTS/playtest_ctl.mjs" sync-save --session "$SESS" --compact
+node "$SCRIPTS/playtest_ctl.mjs" reload-save --session "$SESS" --out "$SHOTS_DIR/05_reload.json"
 # 或 review 模式：node "$SCRIPTS/playtest_ctl.mjs" restore-preview --session "$SESS"
 
-# 6. 导出 GPU/WebGL 验证告警、LongTask 与 WebAudio 健康指标；单款结束释放资源；整批结束关闭浏览器
-node "$SCRIPTS/playtest_ctl.mjs" health --session "$SESS"
-node "$SCRIPTS/playtest_ctl.mjs" logs --session "$SESS"
+# B4. 导出健康指标；单款结束释放资源；整批结束关闭浏览器
+node "$SCRIPTS/playtest_ctl.mjs" health --session "$SESS" --compact
+node "$SCRIPTS/playtest_ctl.mjs" logs --session "$SESS" --out "$SHOTS_DIR/06_logs.json"
 node "$SCRIPTS/playtest_ctl.mjs" close --session "$SESS"
 node "$SCRIPTS/playtest_ctl.mjs" shutdown --session "$SESS"
 ```

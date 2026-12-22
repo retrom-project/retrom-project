@@ -34,6 +34,8 @@ import {
   summarizeLatencies,
   evaluateStressClickSamples,
   computeVisualAuditFromRgba,
+  parseShotSpecs,
+  classifyTriageResult,
 } from './probe_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -1905,6 +1907,244 @@ export class PlaytestHarness {
     };
   }
 
+  async composeContactSheet({
+    shots = [],
+    outPath = null,
+    quality = 0.88,
+    tileWidth = 800,
+    tileHeight = 450,
+  } = {}) {
+    const specs = parseShotSpecs(shots).slice(0, 4);
+    const loaded = [];
+    for (const spec of specs) {
+      const abs = path.resolve(spec.path);
+      if (!fs.existsSync(abs)) continue;
+      const buf = fs.readFileSync(abs);
+      const ext = path.extname(abs).toLowerCase();
+      const mime = ext === '.webp' ? 'image/webp' : (ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png');
+      loaded.push({
+        label: spec.label,
+        path: abs,
+        mime,
+        base64: buf.toString('base64'),
+      });
+    }
+    if (!loaded.length) {
+      return { ok: false, reason: 'no_valid_shots', contact_sheet: null, tileCount: 0, tiles: [] };
+    }
+
+    const destPath = path.resolve(
+      outPath || path.join(this.currentOutDir || '/tmp/retrom_playtest_shots', 'contact_sheet.webp'),
+    );
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+    const tw = Math.max(160, Number(tileWidth) || 800);
+    const th = Math.max(90, Number(tileHeight) || 450);
+    const clampedQuality = Math.max(0.5, Math.min(0.98, Number(quality) || 0.88));
+
+    const dataUrl = await this.apiPage.evaluate(async ({ items, w, h, q }) => {
+      const sheetW = w * 2;
+      const sheetH = h * 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = sheetW;
+      canvas.height = sheetH;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#0b0f17';
+      ctx.fillRect(0, 0, sheetW, sheetH);
+
+      for (let i = 0; i < 4; i += 1) {
+        const col = i % 2;
+        const row = Math.floor(i / 2);
+        const ox = col * w;
+        const oy = row * h;
+
+        ctx.fillStyle = '#111622';
+        ctx.fillRect(ox + 1, oy + 1, w - 2, h - 2);
+
+        const item = items[i];
+        if (!item) continue;
+        const bin = atob(item.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let k = 0; k < bin.length; k += 1) bytes[k] = bin.charCodeAt(k);
+        const blob = new Blob([bytes], { type: item.mime });
+        const bmp = await createImageBitmap(blob);
+        const scale = Math.min((w - 2) / bmp.width, (h - 2) / bmp.height);
+        const dw = Math.round(bmp.width * scale);
+        const dh = Math.round(bmp.height * scale);
+        const dx = ox + Math.floor((w - dw) / 2);
+        const dy = oy + Math.floor((h - dh) / 2);
+        ctx.drawImage(bmp, dx, dy, dw, dh);
+        bmp.close?.();
+
+        // Crisp top-left label badge
+        const badgeText = String(item.label || `shot_${i + 1}`).slice(0, 32);
+        ctx.font = 'bold 18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        const metrics = ctx.measureText(badgeText);
+        const padX = 10;
+        const padY = 6;
+        const bw = Math.ceil(metrics.width) + padX * 2;
+        const bh = 28;
+        const bx = ox + 10;
+        const by = oy + 10;
+        ctx.fillStyle = 'rgba(10, 14, 24, 0.86)';
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+        ctx.fillStyle = '#f8fafc';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, bx + padX, by + Math.floor(bh / 2) + 1);
+      }
+
+      // Subtle 2x2 grid divider lines
+      ctx.strokeStyle = '#263042';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(w, 0);
+      ctx.lineTo(w, sheetH);
+      ctx.moveTo(0, h);
+      ctx.lineTo(sheetW, h);
+      ctx.stroke();
+
+      return canvas.toDataURL('image/webp', q);
+    }, { items: loaded, w: tw, h: th, q: clampedQuality });
+
+    const commaIdx = dataUrl.indexOf(',');
+    const outBuf = Buffer.from(dataUrl.slice(commaIdx + 1), 'base64');
+    fs.writeFileSync(destPath, outBuf);
+
+    return {
+      ok: true,
+      contact_sheet: destPath,
+      width: tw * 2,
+      height: th * 2,
+      bytes: outBuf.length,
+      tileCount: loaded.length,
+      tiles: loaded.map((l) => ({ label: l.label, path: l.path })),
+    };
+  }
+
+  async runRecipe(recipe = {}) {
+    const gameId = recipe.gameId || this.currentGameId;
+    if (!gameId) {
+      throw new Error('runRecipe requires gameId (in recipe or --game-id)');
+    }
+    const outDir = path.resolve(recipe.outDir || this.currentOutDir || `/tmp/retrom_recipe_${gameId}`);
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const sheetCandidates = [];
+    const pushShot = (label, shot) => {
+      if (shot?.preferred_path) {
+        sheetCandidates.push({ label, path: shot.preferred_path });
+      }
+    };
+
+    const info = recipe.includeInfo === false
+      ? null
+      : await this.getGameInfo(gameId).catch((e) => ({ error: e.message }));
+
+    const open = await this.openGame({
+      gameId,
+      coreId: recipe.coreId !== undefined ? recipe.coreId : undefined,
+      purpose: recipe.purpose || 'auto',
+      saveId: recipe.saveId,
+      outDir,
+      bootTimeoutMs: recipe.bootTimeoutMs ? Number(recipe.bootTimeoutMs) : 45_000,
+      settleMs: recipe.settleMs !== undefined ? Number(recipe.settleMs) : 2_500,
+      measureFpsMs: recipe.fpsMs !== undefined ? Number(recipe.fpsMs) : (recipe.measureFpsMs ?? 1_500),
+      dialogMode: recipe.dialogMode || 'accept',
+      probeToolbar: recipe.probeToolbar !== undefined ? Boolean(recipe.probeToolbar) : true,
+      probeIntervalMs: recipe.probeIntervalMs ? Number(recipe.probeIntervalMs) : 800,
+    });
+    pushShot('01_boot', open.screenshot);
+
+    let act = null;
+    if (open.ok && Array.isArray(recipe.steps) && recipe.steps.length > 0) {
+      act = await this.runSteps(recipe.steps);
+      for (const r of act.results || []) {
+        if (r.shot?.preferred_path) pushShot(r.shot.name || `step_${r.i}`, r.shot);
+        if (r.audit?.screenshot?.preferred_path) pushShot(r.audit.screenshot.name || `audit_${r.i}`, r.audit.screenshot);
+        if (r.stress?.screenshot?.preferred_path) pushShot(r.stress.screenshot.name || `stress_${r.i}`, r.stress.screenshot);
+      }
+    }
+
+    let stress = null;
+    if (open.ok && recipe.stressClick) {
+      const sc = typeof recipe.stressClick === 'object' ? recipe.stressClick : {};
+      stress = await this.stressClick({
+        count: sc.count ?? 25,
+        intervalMs: sc.intervalMs ?? 180,
+        x: sc.x ?? 0.5,
+        y: sc.y ?? 0.5,
+        px: Boolean(sc.px),
+        menuToggle: Boolean(sc.menuToggle),
+        settleMs: sc.settleMs ?? 500,
+        shotPrefix: sc.shotPrefix ?? '03_stress',
+      });
+      pushShot('03_after_stress', stress.screenshot);
+    }
+
+    let visualAudit = null;
+    if (open.ok && recipe.visualAudit !== false) {
+      const va = typeof recipe.visualAudit === 'object' ? recipe.visualAudit : {};
+      visualAudit = await this.auditCanvasVisual({
+        maxWidth: va.maxWidth ?? 320,
+        saveShotName: va.shotName ?? '04_audit',
+      });
+      pushShot(va.shotName || '04_audit', visualAudit.screenshot);
+    }
+
+    const [longTasks, audioHealth, runtime] = await Promise.all([
+      this.collectLongTasks(),
+      this.collectAudioHealth(),
+      this.inspectRuntime(),
+    ]);
+    const telemetry = this.getDiagnostics();
+
+    // Pick up to 4 well-spaced screenshots for the 2x2 contact sheet
+    let contactSheet = null;
+    if (recipe.contactSheet !== false && sheetCandidates.length > 0) {
+      let picked = sheetCandidates;
+      if (sheetCandidates.length > 4) {
+        picked = [
+          sheetCandidates[0],
+          sheetCandidates[1],
+          sheetCandidates[sheetCandidates.length - 2],
+          sheetCandidates[sheetCandidates.length - 1],
+        ];
+      }
+      const sheetPath = typeof recipe.contactSheet === 'string'
+        ? path.resolve(recipe.contactSheet)
+        : path.join(outDir, 'contact_sheet.webp');
+      const composed = await this.composeContactSheet({ shots: picked, outPath: sheetPath });
+      if (composed?.ok) contactSheet = composed.contact_sheet;
+    }
+
+    if (recipe.closeAfter === true) {
+      await this.closeRun();
+    }
+
+    const result = {
+      ok: Boolean(open.ok && (!stress || stress.ok !== false)),
+      gameId,
+      outDir,
+      info,
+      open,
+      act,
+      stress,
+      visualAudit,
+      longTasks,
+      audioHealth,
+      gpu: this.getGpuTelemetry(),
+      runtime,
+      telemetry,
+      screenshots: sheetCandidates,
+      contact_sheet: contactSheet,
+    };
+    result.triage = classifyTriageResult(result);
+    return result;
+  }
+
   getDiagnostics() {
     const base = this.telemetry ? this.telemetry.getSummary() : {};
     const consoleErrorsSummary = [...this.consoleErrorMap.values()]
@@ -2016,6 +2256,8 @@ async function runDaemon(args) {
       if (url.pathname === '/boot-probe') return harness.bootProbe(body);
       if (url.pathname === '/stress-click') return harness.stressClick(body);
       if (url.pathname === '/visual-audit') return harness.auditCanvasVisual(body);
+      if (url.pathname === '/compose-sheet') return harness.composeContactSheet(body);
+      if (url.pathname === '/run-recipe') return harness.runRecipe(body);
       if (url.pathname === '/act') return harness.runSteps(body.steps || []);
       if (url.pathname === '/fps') return harness.measureGameFps(body.durationMs || 2500);
       if (url.pathname === '/shot') return harness.captureShot(body.name, { fullPage: Boolean(body.fullPage) });

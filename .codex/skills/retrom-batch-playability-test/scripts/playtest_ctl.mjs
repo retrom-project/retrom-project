@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlaytestHarness } from './playtest_session.mjs';
+import { parseShotSpecs, summarizeCliOutput } from './probe_helpers.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -38,6 +39,11 @@ Daemon Commands (requires --session <file> or env RETROM_PLAYTEST_SESSION):
   visual-audit      Probe D: inspect current canvas for black/white/low-var, black-scene-lit-bottom,
                     repeated empty choice boxes, and 0-1px text edge clipping
                     ([--max-width 320] [--shot-name <label>])
+  contact-sheet     Compose up to 4 labeled screenshots into a single 1600x900 2x2 WebP contact sheet
+                    (--shots "label:path,..." --out <path> [--quality 0.88])
+  run-recipe        Compound 1-call workflow: open/boot-probe + steps + stress-click + visual-audit +
+                    health/logs + contact_sheet.webp (compact stdout by default; full JSON saved to disk)
+                    (--recipe <json-or-file> [--game-id <id>] [--out-dir <dir>])
   act               Execute a JSON array of interactive steps on the running game
                     (--steps '<json>' | --steps-file <path>)
   fps               Measure real in-frame rAF FPS + GPU renderer ([--duration 2500])
@@ -58,7 +64,9 @@ One-Shot Command (no daemon required):
                      [--probe-toolbar] [--steps '<json>'] [--log-prefix <csv>] [--log-all] [--gpu auto])
 
 Global Options:
-  --out-json <path> Write JSON output to file in addition to stdout
+  --out <path>      Write full JSON output to file (alias: --out-json) and emit compact summary to stdout
+  --compact         Emit compact <= ~25-line summary to stdout instead of full verbose JSON
+  --full            Emit full verbose JSON to stdout even when --out or run-recipe is used
   -h, --help        Show this help message
 `);
 }
@@ -163,6 +171,43 @@ export function buildVisualAuditPayload(flags) {
   };
 }
 
+export function buildContactSheetPayload(flags) {
+  const shots = parseShotSpecs(flags.shots || '');
+  return {
+    shots,
+    outPath: typeof flags.out === 'string' ? path.resolve(flags.out) : (typeof flags['sheet-out'] === 'string' ? path.resolve(flags['sheet-out']) : null),
+    quality: flags.quality !== undefined ? Number(flags.quality) : 0.88,
+  };
+}
+
+export function buildRecipePayload(flags) {
+  let recipe = {};
+  if (typeof flags.recipe === 'string' && flags.recipe.trim()) {
+    const raw = flags.recipe.trim();
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+      const parsed = JSON.parse(raw);
+      recipe = Array.isArray(parsed) ? { steps: parsed } : parsed;
+    } else {
+      const abs = path.resolve(raw);
+      const parsed = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      recipe = Array.isArray(parsed) ? { steps: parsed } : parsed;
+    }
+  }
+  if (flags['game-id']) recipe.gameId = flags['game-id'];
+  if (flags['core-id'] !== undefined) recipe.coreId = flags['core-id'];
+  if (flags['out-dir']) recipe.outDir = flags['out-dir'];
+  if (flags.purpose) recipe.purpose = flags.purpose;
+  if (flags['boot-timeout']) recipe.bootTimeoutMs = Number(flags['boot-timeout']);
+  if (flags.settle !== undefined) recipe.settleMs = Number(flags.settle);
+  if (flags['fps-ms'] !== undefined) recipe.fpsMs = Number(flags['fps-ms']);
+  if (flags['probe-toolbar']) recipe.probeToolbar = true;
+  if (flags['close-after']) recipe.closeAfter = true;
+  if (flags.steps || flags['steps-file']) {
+    recipe.steps = parseSteps(flags);
+  }
+  return recipe;
+}
+
 async function main() {
   const { cmd, flags } = parseArgs(process.argv.slice(2));
   if (flags.help || !cmd || cmd === 'help') {
@@ -205,6 +250,18 @@ async function main() {
     case 'visual-audit':
       output = await callDaemon(sessionPath, '/visual-audit', buildVisualAuditPayload(flags));
       break;
+    case 'contact-sheet': {
+      const payload = buildContactSheetPayload(flags);
+      if (!payload.shots.length) throw new Error('contact-sheet requires --shots "label:path,..."');
+      output = await callDaemon(sessionPath, '/compose-sheet', payload);
+      break;
+    }
+    case 'run-recipe': {
+      const payload = buildRecipePayload(flags);
+      if (!payload.gameId) throw new Error('run-recipe requires gameId (via --game-id or inside --recipe)');
+      output = await callDaemon(sessionPath, '/run-recipe', payload);
+      break;
+    }
     case 'act':
       output = await callDaemon(sessionPath, '/act', { steps: parseSteps(flags) });
       break;
@@ -286,12 +343,29 @@ async function main() {
       process.exit(2);
   }
 
-  if (flags['out-json']) {
-    const outPath = path.resolve(flags['out-json']);
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    fs.writeFileSync(outPath, JSON.stringify(output, null, 2), 'utf8');
+  // For contact-sheet, --out is the WebP image destination (not a JSON dump file).
+  const jsonOutFlag = cmd === 'contact-sheet'
+    ? flags['out-json']
+    : (flags['out-json'] || flags.out);
+
+  let detailPath = null;
+  if (typeof jsonOutFlag === 'string' && jsonOutFlag) {
+    detailPath = path.resolve(jsonOutFlag);
+    fs.mkdirSync(path.dirname(detailPath), { recursive: true });
+    fs.writeFileSync(detailPath, `${JSON.stringify(output, null, 2)}\n`, 'utf8');
+  } else if (cmd === 'run-recipe' && output?.outDir) {
+    detailPath = path.join(path.resolve(output.outDir), 'recipe_result.json');
+    fs.mkdirSync(path.dirname(detailPath), { recursive: true });
+    fs.writeFileSync(detailPath, `${JSON.stringify(output, null, 2)}\n`, 'utf8');
   }
-  console.log(JSON.stringify(output, null, 2));
+
+  const useCompact = !flags.full && (
+    Boolean(flags.compact) ||
+    Boolean(detailPath) ||
+    cmd === 'run-recipe'
+  );
+  const toPrint = useCompact ? summarizeCliOutput(cmd, output, { detailPath }) : output;
+  console.log(JSON.stringify(toPrint, null, 2));
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
