@@ -38,6 +38,15 @@ const HOOK_DLL_NAMES = new Set([
   'usp10.dll', 'gdi32.dll', 'advapi32.dll', 'krkr_universal_patch.dll',
 ]);
 
+const STANDARD_RUNTIME_DLL_DIR_RE = /(?:^|\/)(?:lib\/py\d+-windows-[^/]+|lib\/windows-[^/]+|lib\/[^/]*win[^/]*|dlls|bin\/win\d*)\//i;
+const STANDARD_RUNTIME_DLL_NAME_RE = /^(?:libpython|librenpython|libgles|libegl|libgl|libvulkan|libcrypto|libssl|libffi|liblzma|libbz2|libzstd|libfreetype|libharfbuzz|libpng|libjpeg|libwebp|libogg|libvorbis|libopus|libgcc|libstdc\+\+|libwinpthread|python\d+|vcruntime\d*|msvcp\d*|ucrtbase|api-ms-win-|d3d\d+|d3dcompiler|sdl\d*|avcodec|avformat|avutil|swscale|swresample|openal|ffmpeg|vulkan-|icudtl|nw|v8).+\.dll$/i;
+
+export function isStandardRuntimeDll(lowerPath, baseName) {
+  // Never exempt DLLs placed directly inside a game/ content directory (e.g. disguised Ren'Py RPA)
+  if (/(?:^|\/)game\/[^/]+\.dll$/i.test(lowerPath)) return false;
+  return STANDARD_RUNTIME_DLL_DIR_RE.test(lowerPath) || STANDARD_RUNTIME_DLL_NAME_RE.test(baseName);
+}
+
 const TRACKED_FEATURES = [
   { key: 'retrom_metadata', label: '.retrom/ metadata', cores: ['all'] },
   { key: 'retrom_launches', label: '.retrom/launches/*.json', cores: ['all'] },
@@ -323,8 +332,10 @@ export function classifyGameEntries(entries = []) {
       if (HOOK_DLL_NAMES.has(f.base) || /(?:hook|patch|inject|locale|crack|chs|cht|cn)/i.test(f.base)) {
         hookDlls.push(f.raw);
       }
-      // Large DLL (>= 5MB) or DLL placed directly under Ren'Py game/ directory often signals disguised RPA/data archive
-      if (f.size >= 5 * 1024 * 1024 || /(?:^|\/)game\/[^/]+\.dll$/i.test(f.lower)) {
+      // Flag disguised archives: DLL placed inside game/ OR non-runtime DLL >= 5MB.
+      // Standard engine/Python/ANGLE/FFmpeg runtime DLLs under lib/ etc. are excluded.
+      const isGameDirDll = /(?:^|\/)game\/[^/]+\.dll$/i.test(f.lower);
+      if (isGameDirDll || (f.size >= 5 * 1024 * 1024 && !isStandardRuntimeDll(f.lower, f.base))) {
         disguisedArchives.push({ path: f.raw, ext: '.dll', size: f.size });
       }
     }
@@ -504,20 +515,39 @@ export async function runCoreStaticScanner(coreRepoPath, targetDir, options = {}
   const timeoutMs = Number(options.timeoutMs ?? 180_000);
   const startedAt = Date.now();
 
+  let scriptSrc = '';
+  try {
+    scriptSrc = fs.readFileSync(chosen, 'utf8');
+  } catch {
+    scriptSrc = '';
+  }
+
   let tmpOutputPath = null;
+  let tmpSymlinkDir = null;
+  let scanTarget = path.resolve(targetDir);
+  // If --dir is a single archive file, wrap it in a temporary single-file symlink directory
+  // for Python/directory-expecting scanners (cleaned up in finally).
+  if (ext === '.py') {
+    try {
+      if (fs.statSync(scanTarget).isFile()) {
+        tmpSymlinkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'retrom_scan_single_'));
+        fs.symlinkSync(scanTarget, path.join(tmpSymlinkDir, path.basename(scanTarget)));
+        scanTarget = tmpSymlinkDir;
+      }
+    } catch {
+      // Fall back to passing scanTarget directly.
+    }
+  }
+
   let cmdArgs;
   if (ext === '.py') {
-    cmdArgs = [chosen, path.resolve(targetDir)];
+    cmdArgs = [chosen];
+    if (scriptSrc.includes('--json')) cmdArgs.push('--json');
+    cmdArgs.push(scanTarget);
   } else {
     // Inspect script CLI flags generically so heavy scanners (e.g. catsystem2-web/scripts/static-scan.mjs)
     // run fast in metadata-only mode and write JSON to a temp file without stdout maxBuffer risk.
-    let scriptSrc = '';
-    try {
-      scriptSrc = fs.readFileSync(chosen, 'utf8');
-    } catch {
-      scriptSrc = '';
-    }
-    cmdArgs = [chosen, path.resolve(targetDir)];
+    cmdArgs = [chosen, scanTarget];
     // Note: in scanners like catsystem2-web/scripts/static-scan.mjs, 0 means unlimited!
     // Pass 1 for fast preflight sampling without decoding thousands of HG3/PSZ assets.
     if (scriptSrc.includes('--hg3-limit')) cmdArgs.push('--hg3-limit', '1');
@@ -551,7 +581,7 @@ export async function runCoreStaticScanner(coreRepoPath, targetDir, options = {}
       try {
         parsed = JSON.parse(trimmed);
       } catch {
-        // Some scanners print text before JSON; attempt last JSON object extraction.
+        // Some scanners print text before JSON; attempt last JSON object/array extraction.
         const firstBrace = trimmed.indexOf('{');
         const lastBrace = trimmed.lastIndexOf('}');
         if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -562,6 +592,52 @@ export async function runCoreStaticScanner(coreRepoPath, targetDir, options = {}
           }
         }
       }
+    }
+
+    // Normalize array-format scanner outputs (e.g. renpy-web/scripts/scan-games.py --json)
+    if (Array.isArray(parsed)) {
+      const warningSummary = {};
+      const normalizedGames = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const label = String(item.file || item.label || item.filename || item.name || '');
+        const itemWarnings = [];
+        for (const [k, v] of Object.entries(item)) {
+          if (['file', 'label', 'filename', 'name', 'path', 'save_directory', 'loose_rpy_rpyc_pairs'].includes(k)) continue;
+          const active = (Array.isArray(v) && v.length > 0)
+            || (typeof v === 'number' && v > 0)
+            || (v === true);
+          if (active) {
+            const detail = Array.isArray(v) ? v.length : v;
+            itemWarnings.push({ code: k, value: detail });
+            if (!warningSummary[k]) warningSummary[k] = [];
+            if (label) warningSummary[k].push(label);
+          }
+        }
+        normalizedGames.push({
+          label,
+          warnings: itemWarnings,
+          blockers: [],
+          raw: item,
+        });
+      }
+      return {
+        invoked: true,
+        script: chosen,
+        args: cmdArgs.slice(1),
+        ok: true,
+        elapsedMs,
+        format: 'json_array',
+        blockerSummary: {},
+        warningSummary,
+        games: normalizedGames,
+        summary: {
+          total: normalizedGames.length,
+          passed: normalizedGames.filter((g) => g.warnings.length === 0).length,
+          failed: normalizedGames.filter((g) => g.warnings.length > 0).length,
+        },
+        stderr: stderr ? String(stderr).slice(0, 2000) : null,
+      };
     }
 
     if (parsed && typeof parsed === 'object') {
@@ -620,6 +696,9 @@ export async function runCoreStaticScanner(coreRepoPath, targetDir, options = {}
   } finally {
     if (tmpOutputPath) {
       try { fs.unlinkSync(tmpOutputPath); } catch { /* ignore */ }
+    }
+    if (tmpSymlinkDir) {
+      try { fs.rmSync(tmpSymlinkDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
 }

@@ -1772,7 +1772,9 @@ export class PlaytestHarness {
         await this.page.mouse.move(pt.x, pt.y);
         results.push({ i, op, pt });
       } else if (op === 'key') {
-        await this.focusCanvas();
+        if (step.focusCanvas !== false) {
+          await this.focusCanvas();
+        }
         const repeat = Math.max(1, Number(step.repeat) || 1);
         const intervalMs = Number(step.intervalMs) || 250;
         for (let r = 0; r < repeat; r += 1) {
@@ -1785,7 +1787,41 @@ export class PlaytestHarness {
           }
           if (r + 1 < repeat) await this.page.waitForTimeout(intervalMs);
         }
-        results.push({ i, op, key: step.key, repeat });
+        results.push({ i, op, key: step.key, repeat, focusCanvas: step.focusCanvas !== false });
+      } else if (op === 'type') {
+        const text = String(step.text ?? '');
+        const selector = typeof step.selector === 'string' && step.selector.trim() ? step.selector.trim() : null;
+        let focusedSelector = null;
+        if (selector) {
+          // Search main page first, then game iframe, WITHOUT calling focusCanvas().
+          const mainLoc = this.page.locator(selector).first();
+          if (await mainLoc.isVisible().catch(() => false)) {
+            await mainLoc.click({ timeout: 2000 }).catch(() => {});
+            focusedSelector = `main:${selector}`;
+          } else {
+            const gameFrame = await this.getGameFrame();
+            const frameLoc = gameFrame.locator(selector).first();
+            if (await frameLoc.isVisible().catch(() => false)) {
+              await frameLoc.click({ timeout: 2000 }).catch(() => {});
+              focusedSelector = `iframe:${selector}`;
+            }
+          }
+        }
+        if (step.clear) {
+          await this.page.keyboard.press('Control+A').catch(() => {});
+          await this.page.keyboard.press('Backspace').catch(() => {});
+        }
+        if (text) {
+          if (/[^\x20-\x7e]/.test(text)) {
+            await this.page.keyboard.insertText(text);
+          } else {
+            await this.page.keyboard.type(text, { delay: step.delayMs ?? 20 });
+          }
+        }
+        if (step.submit) {
+          await this.page.keyboard.press('Enter');
+        }
+        results.push({ i, op, textLength: text.length, focusedSelector, submit: Boolean(step.submit) });
       } else if (op === 'advance') {
         const count = Math.max(1, Number(step.count) || 5);
         const intervalMs = Number(step.intervalMs) || 450;

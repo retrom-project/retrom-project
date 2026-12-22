@@ -172,7 +172,8 @@
 | `click` / `dblclick` | `{"op":"click","x":0.5,"y":0.7}` | 左键/双击画布归一化坐标 `(0..1, 0..1)`（加 `"px":true` 表示视口像素坐标） |
 | `rclick` | `{"op":"rclick","x":0.5,"y":0.5}` | 右键画布（常用于唤出系统/存读档菜单或取消子菜单） |
 | `move` | `{"op":"move","x":0.5,"y":0.95}` | 移动指针（唤出自动隐藏的底部/侧边 HUD 工具栏） |
-| `key` | `{"op":"key","key":"Enter","repeat":3,"intervalMs":400}` | 聚焦画布后按键（支持 `holdMs` 长按） |
+| `key` | `{"op":"key","key":"Enter","repeat":3,"intervalMs":400,"focusCanvas":true}` | 聚焦画布后按键（支持 `holdMs` 长按；设 `"focusCanvas":false` 时不抢占当前 DOM `<input>` 焦点） |
+| `type` | `{"op":"type","text":"主角","selector":"input","clear":false,"submit":true}` | 向当前聚焦或指定 `selector` 的 DOM `<input>`/`<textarea>` 输入文本（不调用 `focusCanvas`，支持中文与 `submit` 回车确认） |
 | `advance` | `{"op":"advance","count":5,"intervalMs":450,"mode":"click"}` | 连续推进对话（`mode`: `"click"` \| `"enter"` \| `"space"`） |
 | `wait` | `{"op":"wait","ms":2000}` | 等待指定毫秒 |
 | `shot` | `{"op":"shot","name":"02_dialogue","fullPage":false}` | 截画布 PNG → 转质量 90 WebP（`preferred_path`）+ 亮度/黑屏检测 |

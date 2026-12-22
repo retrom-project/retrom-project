@@ -21,6 +21,7 @@ import {
 } from './probe_helpers.mjs';
 import {
   readZipCentralDirectory,
+  isStandardRuntimeDll,
   classifyGameEntries,
   buildFeatureCoverageMatrix,
   buildCompactPreflightSummary,
@@ -593,6 +594,71 @@ test('readZipCentralDirectory parses ZIP32, ZIP64, and Shift-JIS filenames witho
     assert.equal(timedOutReport.coreStaticScan.ok, false);
     assert.equal(timedOutReport.coreStaticScan.timedOut, true);
     assert.ok(timedOutReport.coreStaticScan.error.includes('timed out'));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('classifyGameEntries excludes standard runtime DLLs from disguised_dll_or_blend while keeping game/ DLLs', () => {
+  assert.equal(isStandardRuntimeDll('lib/py3-windows-x86_64/librenpython.dll', 'librenpython.dll'), true);
+  assert.equal(isStandardRuntimeDll('lib/py3-windows-x86_64/libglesv2.dll', 'libglesv2.dll'), true);
+  assert.equal(isStandardRuntimeDll('lib/py3-windows-x86_64/libpython3.12.dll', 'libpython3.12.dll'), true);
+  assert.equal(isStandardRuntimeDll('game/secret.dll', 'secret.dll'), false);
+  assert.equal(isStandardRuntimeDll('custom_archive.dll', 'custom_archive.dll'), false);
+
+  const renpyClean = classifyGameEntries([
+    { path: 'lib/py3-windows-x86_64/librenpython.dll', isDirectory: false, uncompressedSize: 25 * 1024 * 1024 },
+    { path: 'lib/py3-windows-x86_64/libpython3.12.dll', isDirectory: false, uncompressedSize: 13 * 1024 * 1024 },
+    { path: 'lib/py3-windows-x86_64/libGLESv2.dll', isDirectory: false, uncompressedSize: 7 * 1024 * 1024 },
+    { path: 'game/archive.rpa', isDirectory: false, uncompressedSize: 100 * 1024 * 1024 },
+  ]);
+  assert.equal(renpyClean.features.disguised_dll_or_blend, false);
+  assert.equal(renpyClean.disguisedArchives.length, 0);
+
+  const renpyDisguised = classifyGameEntries([
+    { path: 'lib/py3-windows-x86_64/librenpython.dll', isDirectory: false, uncompressedSize: 25 * 1024 * 1024 },
+    { path: 'game/payload.dll', isDirectory: false, uncompressedSize: 2 * 1024 * 1024 },
+  ]);
+  assert.equal(renpyDisguised.features.disguised_dll_or_blend, true);
+  assert.equal(renpyDisguised.disguisedArchives.length, 1);
+  assert.equal(renpyDisguised.disguisedArchives[0].path, 'game/payload.dll');
+});
+
+test('scanPreflight supports single-ZIP --dir with directory-only python --json array scanner', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'retrom-probe-singlepy-'));
+  try {
+    const singleZip = path.join(tmpDir, 'sample_renpy.zip');
+    await fsp.writeFile(singleZip, buildSyntheticZip([
+      { name: 'game/archive.rpa', data: 'RPA' },
+      { name: 'lib/py3-windows-x86_64/librenpython.dll', data: 'DLL', declaredSize: 25 * 1024 * 1024 },
+    ], { forceZip64: true }));
+
+    const pyRepo = path.join(tmpDir, 'mock-renpy-repo');
+    await fsp.mkdir(path.join(pyRepo, 'scripts'), { recursive: true });
+    // Strict directory-only python scanner matching renpy-web/scripts/scan-games.py --json contract
+    await fsp.writeFile(
+      path.join(pyRepo, 'scripts', 'scan-games.py'),
+      `import json, os, sys
+args = sys.argv[1:]
+as_json = '--json' in args
+target = [a for a in args if a != '--json'][0]
+assert os.path.isdir(target), f'Expected directory, got {target}'
+zips = [f for f in sorted(os.listdir(target)) if f.endswith('.zip')]
+out = [{'file': z, 'swapped_rpa': ['archive.rpa'], 'bundled_videos': ['op.webm', 'ed.webm'], 'has_steam_appid': False} for z in zips]
+print(json.dumps(out))
+`,
+    );
+
+    const report = await scanPreflight({ dir: singleZip, core: 'renpy', coreRepo: pyRepo });
+    assert.equal(report.totalTargets, 1);
+    assert.equal(report.parsedOk, 1);
+    assert.equal(report.featureCoverageMatrix.disguised_dll_or_blend.count, 0);
+    assert.equal(report.coreStaticScan.invoked, true);
+    assert.equal(report.coreStaticScan.ok, true);
+    assert.equal(report.coreStaticScan.format, 'json_array');
+    assert.deepEqual(report.coreStaticScan.warningSummary.swapped_rpa, ['sample_renpy.zip']);
+    assert.deepEqual(report.coreStaticScan.warningSummary.bundled_videos, ['sample_renpy.zip']);
+    assert.equal(report.games[0].scannerWarnings.length, 2);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

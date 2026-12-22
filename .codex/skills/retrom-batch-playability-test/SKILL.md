@@ -74,7 +74,7 @@ node "$SCRIPTS/playtest_ctl.mjs" open --session "$SESS" \
 # 或独立调用 Probe A：
 # node "$SCRIPTS/playtest_ctl.mjs" boot-probe --session "$SESS" --game-id "$GAME_ID" --out-dir "$SHOTS_DIR"
 
-# 4. 视觉定位按钮后进入游玩，执行高频连点压测（Probe B）与视觉不变量巡检（Probe D）
+# 4. 视觉定位按钮后进入游玩（遇 HTML 姓名输入框时可用 {"op":"type","selector":"input","text":"Player","submit":true}，不抢占 canvas 焦点），执行高频连点压测（Probe B）与视觉不变量巡检（Probe D）
 node "$SCRIPTS/playtest_ctl.mjs" act --session "$SESS" --steps '[
   {"op":"click","x":0.50,"y":0.72},
   {"op":"wait","ms":2500},
