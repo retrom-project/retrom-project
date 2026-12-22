@@ -34,6 +34,7 @@ import {
 import {
   parseArgs as parseCtlArgs,
   buildOpenPayload,
+  buildActPayload,
   buildStressClickPayload,
   buildVisualAuditPayload,
   buildContactSheetPayload,
@@ -836,6 +837,61 @@ test('classifyTriageResult accurately categorizes CLEAN, WARN_NEEDS_REVIEW, and 
   assert.equal(fail.verdict, 'FAIL');
   assert.ok(fail.reasons.some((r) => r.startsWith('boot_timeout')));
   assert.ok(fail.reasons.includes('page_errors:1'));
+
+  // Modal-blocked dark screen (e.g. centered 18+ age gate on black canvas, lumaMean=0.011) must NEVER be CLEAN
+  const darkModal = classifyTriageResult({
+    open: { ok: true, bootStatus: 'running', bootMs: 3500, fps: { avg_fps: 60 }, bootProbe: { maxLongTaskMs: 289, starvationWarning: false } },
+    advance: { tries: 6, unchangedFromBoot: true, unchangedOnDarkScreen: true, finalLumaMean: 0.011 },
+    stress: { ok: true, fps: { avg: 60, min: 60 }, canvasFrameDelta: { uniqueHashes: 1 }, blackSceneStuckTextbox: false, frozenUnresponsive: false },
+    visualAudit: { ok: true, lumaMean: 0.011, lumaStd: 0.0586, isAllBlack: false, isAllWhite: false, blackSceneLitBottom: false, warnings: [] },
+    audioHealth: { contextState: 'running', pastDueStarts: 0, decodeErrors: 0, audioWarning: false },
+    telemetry: { consoleErrorCount: 0, pageErrorCount: 0, gpuValidationWarningCount: 0, httpErrorCount: 0 },
+  });
+  assert.equal(darkModal.verdict, 'WARN_NEEDS_REVIEW');
+  assert.ok(darkModal.reasons.some((r) => r.startsWith('visual:dark_or_modal_blocked')));
+  assert.ok(darkModal.reasons.includes('advance:unchanged_on_dark_or_modal_screen'));
+});
+
+test('health, logs, and state compact summaries report identical currentGameId and warning counts', () => {
+  const sharedDiag = { consoleErrorCount: 0, consoleWarningCount: 2, pageErrorCount: 0, gpuValidationWarningCount: 1 };
+  const healthRaw = {
+    ok: true,
+    currentGameId: 'game-42',
+    gpu: { gpuMode: 'swiftshader', isSwiftShader: true },
+    longTasks: { maxLongTaskMs: 210, starvationWarning: false },
+    audioHealth: { contextState: 'running', totalStarts: 4, pastDueStarts: 0, audioWarning: false },
+    ...sharedDiag,
+    telemetry: sharedDiag,
+  };
+  const logsRaw = {
+    ok: true,
+    currentGameId: 'game-42',
+    gpu: { gpuMode: 'swiftshader', isSwiftShader: true },
+    longTasks: { maxLongTaskMs: 210, starvationWarning: false },
+    audioHealth: { contextState: 'running', totalStarts: 4, pastDueStarts: 0, audioWarning: false },
+    ...sharedDiag,
+    telemetry: sharedDiag,
+  };
+  const h = summarizeCliOutput('health', healthRaw);
+  const l = summarizeCliOutput('logs', logsRaw);
+  assert.equal(h.currentGameId, 'game-42');
+  assert.equal(l.currentGameId, 'game-42');
+  assert.equal(h.consoleWarnings, 2);
+  assert.equal(l.consoleWarnings, 2);
+  assert.equal(h.gpuWarnings, 1);
+  assert.equal(l.gpuWarnings, 1);
+});
+
+test('buildActPayload forwards --out-dir and omits it when absent', () => {
+  const withOut = parseCtlArgs(['act', '--out-dir', '/tmp/custom_shots', '--steps', '[{"op":"shot","name":"s1"}]']);
+  const p1 = buildActPayload(withOut.flags);
+  assert.equal(p1.outDir, path.resolve('/tmp/custom_shots'));
+  assert.equal(p1.steps.length, 1);
+
+  const withoutOut = parseCtlArgs(['act', '--steps', '[{"op":"wait","ms":100}]']);
+  const p2 = buildActPayload(withoutOut.flags);
+  assert.equal(p2.outDir, undefined);
+  assert.equal(p2.steps.length, 1);
 });
 
 test('summarizeCliOutput keeps stdout compact (<= 25 lines) and preserves key verdicts & paths', () => {

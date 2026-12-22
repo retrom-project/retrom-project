@@ -45,10 +45,10 @@ Daemon Commands (requires --session <file> or env RETROM_PLAYTEST_SESSION):
                     health/logs + contact_sheet.webp (compact stdout by default; full JSON saved to disk)
                     (--recipe <json-or-file> [--game-id <id>] [--out-dir <dir>])
   act               Execute a JSON array of interactive steps on the running game
-                    (--steps '<json>' | --steps-file <path>)
+                    (--steps '<json>' | --steps-file <path> [--out-dir <dir>])
   fps               Measure real in-frame rAF FPS + GPU renderer ([--duration 2500])
   shot              Capture canvas (or --full-page) PNG + quality-90 WebP + luma check
-                    ([--name <label>] [--full-page])
+                    ([--name <label>] [--full-page] [--out-dir <dir>])
   sync-save         Reveal Retrom HUD toolbar and click save/sync ([--timeout 15000])
   restore-preview   In review mode, click 恢复预览存档 and wait for fresh runtime boot
   reload-save       In play mode, start a fresh Run using the game's latest server save
@@ -171,6 +171,13 @@ export function buildVisualAuditPayload(flags) {
   };
 }
 
+export function buildActPayload(flags) {
+  return {
+    steps: parseSteps(flags),
+    ...(typeof flags['out-dir'] === 'string' && flags['out-dir'] ? { outDir: path.resolve(flags['out-dir']) } : {}),
+  };
+}
+
 export function buildContactSheetPayload(flags) {
   const shots = parseShotSpecs(flags.shots || '');
   return {
@@ -263,7 +270,7 @@ async function main() {
       break;
     }
     case 'act':
-      output = await callDaemon(sessionPath, '/act', { steps: parseSteps(flags) });
+      output = await callDaemon(sessionPath, '/act', buildActPayload(flags));
       break;
     case 'fps':
       output = await callDaemon(sessionPath, '/fps', {
@@ -274,6 +281,7 @@ async function main() {
       output = await callDaemon(sessionPath, '/shot', {
         name: flags.name || `shot_${Date.now()}`,
         fullPage: Boolean(flags['full-page']),
+        ...(typeof flags['out-dir'] === 'string' && flags['out-dir'] ? { outDir: path.resolve(flags['out-dir']) } : {}),
       });
       break;
     case 'sync-save':

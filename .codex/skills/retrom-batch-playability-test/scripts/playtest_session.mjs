@@ -1757,10 +1757,16 @@ export class PlaytestHarness {
     });
   }
 
-  async runSteps(steps) {
+  async runSteps(steps, options = {}) {
     if (!Array.isArray(steps)) throw new Error('steps must be an array');
+    const prevOutDir = this.currentOutDir;
+    if (options.outDir) {
+      this.currentOutDir = path.resolve(options.outDir);
+      fs.mkdirSync(this.currentOutDir, { recursive: true });
+    }
     const results = [];
-    for (let i = 0; i < steps.length; i += 1) {
+    try {
+      for (let i = 0; i < steps.length; i += 1) {
       const step = steps[i];
       const op = step.op;
       if (op === 'click' || op === 'rclick' || op === 'dblclick') {
@@ -1896,6 +1902,11 @@ export class PlaytestHarness {
         results.push({ i, op, probe: await this.bootProbe({}) });
       } else {
         throw new Error(`Unsupported step op: "${op}"`);
+      }
+      }
+    } finally {
+      if (options.outDir) {
+        this.currentOutDir = prevOutDir;
       }
     }
 
@@ -2245,8 +2256,14 @@ async function runDaemon(args) {
           currentGameId: harness.currentGameId,
           longTasks,
           audioHealth,
+          consoleErrorCount: diag.consoleErrorCount,
+          consoleWarningCount: diag.consoleWarningCount,
+          pageErrorCount: diag.pageErrorCount,
+          httpErrorCount: diag.httpErrorCount,
+          requestFailedCount: diag.requestFailedCount,
           gpuValidationWarningCount: diag.gpuValidationWarningCount,
           gpuValidationWarnings: diag.gpuValidationWarnings,
+          telemetry: diag,
           lastBootProbe: harness.lastBootProbe,
         };
       }
@@ -2258,9 +2275,20 @@ async function runDaemon(args) {
       if (url.pathname === '/visual-audit') return harness.auditCanvasVisual(body);
       if (url.pathname === '/compose-sheet') return harness.composeContactSheet(body);
       if (url.pathname === '/run-recipe') return harness.runRecipe(body);
-      if (url.pathname === '/act') return harness.runSteps(body.steps || []);
+      if (url.pathname === '/act') return harness.runSteps(body.steps || [], { outDir: body.outDir || null });
       if (url.pathname === '/fps') return harness.measureGameFps(body.durationMs || 2500);
-      if (url.pathname === '/shot') return harness.captureShot(body.name, { fullPage: Boolean(body.fullPage) });
+      if (url.pathname === '/shot') {
+        const prev = harness.currentOutDir;
+        if (body.outDir) {
+          harness.currentOutDir = path.resolve(body.outDir);
+          fs.mkdirSync(harness.currentOutDir, { recursive: true });
+        }
+        try {
+          return await harness.captureShot(body.name, { fullPage: Boolean(body.fullPage) });
+        } finally {
+          if (body.outDir) harness.currentOutDir = prev;
+        }
+      }
       if (url.pathname === '/sync-save') return harness.syncSave(body.timeoutMs || 15_000);
       if (url.pathname === '/restore-preview') return harness.restorePreview(body);
       if (url.pathname === '/reload-save') return harness.reloadWithServerSave(body);
@@ -2269,12 +2297,19 @@ async function runDaemon(args) {
           harness.collectLongTasks(),
           harness.collectAudioHealth(),
         ]);
+        const diag = harness.getDiagnostics();
         return {
           ok: true,
+          currentRunId: harness.currentRunId,
+          currentGameId: harness.currentGameId,
           gpu: harness.getGpuTelemetry(),
           longTasks,
           audioHealth,
-          telemetry: harness.getDiagnostics(),
+          consoleErrorCount: diag.consoleErrorCount,
+          consoleWarningCount: diag.consoleWarningCount,
+          pageErrorCount: diag.pageErrorCount,
+          gpuValidationWarningCount: diag.gpuValidationWarningCount,
+          telemetry: diag,
           lastBootProbe: harness.lastBootProbe,
         };
       }
@@ -2285,9 +2320,12 @@ async function runDaemon(args) {
           harness.collectAudioHealth(),
         ]);
         const gpu = harness.getGpuTelemetry();
+        const diag = harness.getDiagnostics();
         return {
+          currentRunId: harness.currentRunId,
+          currentGameId: harness.currentGameId,
           runtime,
-          telemetry: harness.getDiagnostics(),
+          telemetry: diag,
           longTasks,
           audioHealth,
           lastBootProbe: harness.lastBootProbe,

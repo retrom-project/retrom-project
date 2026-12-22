@@ -34,6 +34,7 @@ Phase 1: 隔离 PFB 建环与批量导入（完整记录导入/规范化失败�
    - 将 L0 产出的 `triage.json` 与 `contact_sheet.webp` 切片交给短生命周期子 Agent，优先选用高性价比强视觉轻量模型——**`Gemini Helium (Low/Medium)`**（`gemini-helium-low` / `gemini-helium-medium`，成本约 Neon 一半且具备强 UI/视觉识别精度；无 Helium 时回退 `flash`）。
    - **先粗看拼图再按需放大**：每款游戏先以 **`MediaResolution: "medium"`** 读取 **1 张 `contact_sheet.webp`** 确认 4 个关键阶段；仅当出现 `WARN_NEEDS_REVIEW` / `FAIL` 或疑似文字/排版/渲染缺陷时，才以 `high` 分辨率放大查看单张原始 `.webp` 截图。
    - **合并指令与精简 stdout**：交互式补测与存读档验证优先使用 `playtest_ctl.mjs run-recipe` 或 `--compact` / `--out <file>`，让完整日志落盘 JSON、stdout 保持在 `<= ~25` 行核心摘要，避免冗长数组污染上下文。
+   - **反盲点预算（Anti-Blind-Poking Budget）**：寻找交互式 UI 目标（菜单、存读档入口、标题按钮、关闭弹窗）时，必须将 4–6 个候选点击/悬停/热键**合并到单次 `act` 批量调用**中；若连续 **2–3 次批量探测**仍无法到达目标，立即停止并标记 `[SUSPICIOUS]`（留待 Phase 3 查源码/脚本确认），**严禁逐个坐标发 15–30 轮单步盲点**。
 3. **L2（旗舰推理模型 · Phase 3/4 根因分析与通用修复）**：
    - 仅在汇总归因、反汇编/源码定位以及实施核心/runtime/宿主通用修复时动用旗舰推理模型（如 `Gemini Neon (High)` / `pro`）。
 4. **批处理重置卫生（Batch-and-Reset Worker Hygiene）**：

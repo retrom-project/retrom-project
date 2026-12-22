@@ -125,13 +125,17 @@ async function heuristicLogoAdvance(harness, { maxTries = 6, waitMs = 650 } = {}
     { op: 'click', x: 0.5, y: 0.5 },
     { op: 'key', key: 'Enter' },
   ];
+  let initialHash = null;
   let prevHash = null;
+  let lastProbe = null;
   let stableNonBlankCount = 0;
   let tries = 0;
 
   for (let i = 0; i < Math.min(maxTries, inputs.length); i += 1) {
     const probe = await harness.auditCanvasVisual({ maxWidth: 160 }).catch(() => ({ ok: false }));
-    const isBlank = !probe.ok || probe.isAllBlack || probe.isAllWhite || probe.isLowVariance;
+    lastProbe = probe;
+    if (i === 0 && probe.ok) initialHash = probe.pixelHash || null;
+    const isBlank = !probe.ok || probe.isAllBlack || probe.isAllWhite || probe.isLowVariance || (typeof probe.lumaMean === 'number' && probe.lumaMean < 0.05);
     if (!isBlank && probe.pixelHash && probe.pixelHash === prevHash) {
       stableNonBlankCount += 1;
       if (stableNonBlankCount >= 1) break;
@@ -149,8 +153,20 @@ async function heuristicLogoAdvance(harness, { maxTries = 6, waitMs = 650 } = {}
     tries += 1;
   }
 
+  const finalProbe = await harness.auditCanvasVisual({ maxWidth: 160 }).catch(() => lastProbe || { ok: false });
+  const finalHash = finalProbe?.ok ? (finalProbe.pixelHash || null) : null;
+  const finalLuma = finalProbe?.ok && typeof finalProbe.lumaMean === 'number' ? finalProbe.lumaMean : null;
+  const unchangedFromBoot = Boolean(initialHash && finalHash && initialHash === finalHash);
+  const unchangedOnDarkScreen = Boolean(unchangedFromBoot && finalLuma !== null && finalLuma < 0.08);
+
   const shot = await harness.captureShot('02_gameplay', { fullPage: false }).catch(() => null);
-  return { tries, screenshot: shot };
+  return {
+    tries,
+    unchangedFromBoot,
+    unchangedOnDarkScreen,
+    finalLumaMean: finalLuma,
+    screenshot: shot,
+  };
 }
 
 export function formatSummaryTable(triage) {

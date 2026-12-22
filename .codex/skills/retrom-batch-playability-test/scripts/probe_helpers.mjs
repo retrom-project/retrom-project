@@ -1302,6 +1302,19 @@ export function classifyTriageResult(result = {}) {
       `audio_warning:pastDue=${audio.pastDueStarts || 0},decodeErr=${audio.decodeErrors || 0}`,
     );
   }
+  if (audit?.ok && !audit.isAllBlack && typeof audit.lumaMean === 'number' && audit.lumaMean < 0.05) {
+    escalate('WARN_NEEDS_REVIEW', `visual:dark_or_modal_blocked(luma=${audit.lumaMean})`);
+  }
+  const advance = result.advance || null;
+  if (advance?.unchangedOnDarkScreen) {
+    escalate('WARN_NEEDS_REVIEW', 'advance:unchanged_on_dark_or_modal_screen');
+  } else if (
+    advance?.unchangedFromBoot &&
+    stress?.canvasFrameDelta &&
+    stress.canvasFrameDelta.uniqueHashes <= 1
+  ) {
+    escalate('WARN_NEEDS_REVIEW', 'advance:no_visual_progress_after_boot');
+  }
   if (audit?.ok && Array.isArray(audit.warnings)) {
     for (const w of audit.warnings) {
       if (!w?.code) continue;
@@ -1478,9 +1491,9 @@ export function summarizeCliOutput(cmd, data, options = {}) {
       audioStarts: data.audioHealth?.totalStarts ?? 0,
       audioPastDue: data.audioHealth?.pastDueStarts ?? 0,
       audioWarning: Boolean(data.audioHealth?.audioWarning),
-      consoleErrors: diag.consoleErrorCount ?? 0,
-      consoleWarnings: diag.consoleWarningCount ?? 0,
-      pageErrors: diag.pageErrorCount ?? 0,
+      consoleErrors: data.consoleErrorCount ?? diag.consoleErrorCount ?? 0,
+      consoleWarnings: data.consoleWarningCount ?? diag.consoleWarningCount ?? 0,
+      pageErrors: data.pageErrorCount ?? diag.pageErrorCount ?? 0,
       gpuWarnings: data.gpuValidationWarningCount ?? diag.gpuValidationWarningCount ?? 0,
       ...baseMeta,
     };
