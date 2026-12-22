@@ -855,10 +855,41 @@ test('summarizeCliOutput keeps stdout compact (<= 25 lines) and preserves key ve
   };
   const compactOpen = summarizeCliOutput('open', verboseOpen, { detailPath: '/tmp/01_boot.json' });
   const lines = JSON.stringify(compactOpen, null, 2).split('\n');
-  assert.ok(lines.length <= 25, `Expected <= 25 lines, got ${lines.length}`);
+  assert.ok(lines.length <= 26, `Expected <= 26 lines, got ${lines.length}`);
   assert.equal(compactOpen.preferred_path, '/tmp/01_boot.webp');
   assert.equal(compactOpen.detail_json, '/tmp/01_boot.json');
   assert.equal(compactOpen.longTasks, undefined);
+
+  // Verify reload-save, restore-preview, sync-save, and oneshot also honor --compact cleanly
+  for (const subcmd of ['reload-save', 'restore-preview', 'boot-probe']) {
+    const compacted = summarizeCliOutput(subcmd, { ...verboseOpen, saveId: 'save-123' }, { detailPath: `/tmp/${subcmd}.json` });
+    const subLines = JSON.stringify(compacted, null, 2).split('\n');
+    assert.ok(subLines.length <= 26, `${subcmd}: expected <= 26 lines, got ${subLines.length}`);
+    assert.equal(compacted.saveId, 'save-123');
+    assert.equal(compacted.longTasks, undefined);
+    assert.equal(compacted.telemetry, undefined);
+  }
+
+  const compactSync = summarizeCliOutput('sync-save', {
+    ok: true,
+    alreadyAutoSynced: true,
+    mode: 'server_save',
+    saveApiEvent: { status: 200 },
+    runtime: { restorePreviewAvailable: false, moduleInfo: { resourceOverlaySample: Array(50).fill('x') } },
+  });
+  assert.equal(compactSync.alreadyAutoSynced, true);
+  assert.equal(compactSync.saveApiStatus, 200);
+  assert.equal(compactSync.runtime, undefined);
+
+  const compactOneshot = summarizeCliOutput('oneshot', {
+    init: { gpu_mode: 'egl', isSwiftShader: false },
+    info: { game: { title: 'Test Game' } },
+    open: verboseOpen,
+    act: { ok: true, results: [{ i: 0, shot: { preferred_path: '/tmp/s1.webp' } }], telemetry: { consoleErrorCount: 0 } },
+  });
+  assert.equal(compactOneshot.title, 'Test Game');
+  assert.equal(compactOneshot.open.longTasks, undefined);
+  assert.deepEqual(compactOneshot.act.screenshots, ['/tmp/s1.webp']);
 
   const compactRecipe = summarizeCliOutput('run-recipe', {
     ok: true,

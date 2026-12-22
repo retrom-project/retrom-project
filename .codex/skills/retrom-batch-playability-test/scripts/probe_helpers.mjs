@@ -1373,7 +1373,7 @@ export function summarizeCliOutput(cmd, data, options = {}) {
     };
   }
 
-  if (cmd === 'open' || cmd === 'boot-probe') {
+  if (cmd === 'open' || cmd === 'boot-probe' || cmd === 'reload-save' || cmd === 'restore-preview') {
     const open = cmd === 'boot-probe' && data.open ? data.open : data;
     const bp = open.bootProbe || data;
     const diag = open.telemetry || data.telemetry || {};
@@ -1384,6 +1384,7 @@ export function summarizeCliOutput(cmd, data, options = {}) {
       bootMs: open.bootMs ?? data.bootMs ?? null,
       purpose: open.purpose ?? null,
       coreId: open.coreId ?? null,
+      saveId: open.saveId ?? null,
       gpu: open.gpu?.gpuMode ?? data.gpu?.gpuMode ?? null,
       isSwiftShader: open.gpu?.isSwiftShader ?? data.gpu?.isSwiftShader ?? null,
       fpsAvg: open.fps?.avg_fps ?? null,
@@ -1397,6 +1398,32 @@ export function summarizeCliOutput(cmd, data, options = {}) {
       pageErrors: diag.pageErrorCount ?? 0,
       gpuWarnings: diag.gpuValidationWarningCount ?? 0,
       preferred_path: open.screenshot?.preferred_path ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'sync-save') {
+    return {
+      ok: Boolean(data.ok),
+      alreadyAutoSynced: Boolean(data.alreadyAutoSynced),
+      mode: data.mode ?? null,
+      reason: data.reason ?? null,
+      saveApiStatus: data.saveApiEvent?.status ?? null,
+      restorePreviewAvailable: data.runtime?.restorePreviewAvailable ?? null,
+      ...baseMeta,
+    };
+  }
+
+  if (cmd === 'oneshot') {
+    const openSummary = data.open ? summarizeCliOutput('open', data.open) : null;
+    const actSummary = data.act ? summarizeCliOutput('act', data.act) : null;
+    return {
+      ok: Boolean(data.open?.ok),
+      gpu: data.init?.gpu_mode ?? null,
+      isSwiftShader: data.init?.isSwiftShader ?? null,
+      title: data.info?.game?.title ?? null,
+      open: openSummary,
+      act: actSummary,
       ...baseMeta,
     };
   }
