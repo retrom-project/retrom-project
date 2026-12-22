@@ -29,7 +29,11 @@ Phase 1: 隔离 PFB 建环与批量导入（完整记录导入/规范化失败�
 ## Phase 1：隔离 PFB 建环与批量导入
 
 1. 按 [retrom-pfb-workflow](../retrom-pfb-workflow/SKILL.md) 创建命名 PFB worktree（包含 `retrom`、`retrom-runtime` 与目标核心仓库），导入已校验的 Provider 基础包并启动开发容器，确认稳定 URL `http://<pfb-id>.localhost:3000` 健康可用。
-2. **只读预扫描原始包元数据**（可选但强烈推荐）：在导入或普查前扫描压缩包目录结构（如多 `.exe`、补丁归档、`.retrom/launches/`、Hook DLL、加密/特殊头、预置存档目录等），生成 `patch_hints.json`，帮助测试者准确识别每款游戏应核验的补丁与语言。
+2. **只读预扫描原始包元数据与特性覆盖矩阵（Probe E，强烈推荐）**：使用 [scripts/preflight_scan.mjs](./scripts/preflight_scan.mjs) 直接读取 ZIP Central Directory（零解压、支持 ZIP64）扫描压缩包目录结构（`.retrom/`、`uif_config.json`、`sjis_ext.bin`、多 `.exe`、Hook/伪装 `.dll`/`.blend`、`.rpa`/`.xp3`/`.pfs`/`.ypf`/`.arc`/`.int`/`.war`、视频及 `_m` 透明通道遮罩、`.efk`/`.psb`、内置字体），生成含 **Feature Coverage Matrix** 与 `zeroCoverageBlindSpots`（0 覆盖盲区）的 `preflight_report.json`；传入 `--core-repo <path>` 时自动联动核心仓库已有静态扫描器（如 `scripts/static-scan.mjs` / `scan-games.py`）合并告警。
+   ```bash
+   node "$SCRIPTS/preflight_scan.mjs" --dir "<raw-zips-dir>" --core "<core-id>" \
+     --core-repo "<core-repo-path>" --out "$WORK_DIR/preflight_report.json"
+   ```
 3. **批量导入并允许单项失败**：通过 Retrom 服务器来源扫描批量导入全部目标游戏；遇到 `CONTENT_NORMALIZATION_FAILED` 等失败项时完整记录错误码与原因，继续导入其余游戏。
 4. **优先审批为 `published`**：将可审批的游戏批量发布为 `published`（启用 `purpose=play` 真玩家路径与 `/api/v1/saves` 服务端持久化存读档），无法审批的留在 `pending_review`（仍可通过 `purpose=review` 试玩与本地预览恢复验证）。产出包含 `game_id`、`filename`、`status`、`import_status`、`import_error` 与凭据的 `pfb_games_manifest.json`。
 
@@ -40,12 +44,18 @@ Phase 1: 隔离 PFB 建环与批量导入（完整记录导入/规范化失败�
 ### 1. 可复用跨核心 Playwright 驱动脚本
 
 本 skill 提供基于 [retrom-playwright-browser](../retrom-playwright-browser/SKILL.md)（自动启用宿主机 GPU `ANGLE/EGL` 硬解，无 GPU 时无缝回退 SwiftShader）的通用脚本：
-- [scripts/playtest_session.mjs](./scripts/playtest_session.mjs)：单 Worker 持久热浏览器会话守护进程（绑定独立 `127.0.0.1:0` 随机端口与 `--session` 文件，多 Worker 并发安全；内置同源静态 JSON 辅助页 `apiPage` 解决 Node 侧 `*.localhost` DNS 解析问题并自动携带 `X-Retrom-Csrf` 与共享登录 Cookie；自动按 `game.status` 切换 `play` / `review`）。
-- [scripts/playtest_ctl.mjs](./scripts/playtest_ctl.mjs)：轻量 CLI 客户端（`health` / `info` / `set-launch` / `open` / `act` / `fps` / `shot` / `sync-save` / `restore-preview` / `reload-save` / `state` / `close` / `shutdown`）与单次独立模式 `oneshot`。
+- [scripts/playtest_session.mjs](./scripts/playtest_session.mjs)：单 Worker 持久热浏览器会话守护进程（绑定独立 `127.0.0.1:0` 随机端口与 `--session` 文件，多 Worker 并发安全；内置同源静态 JSON 辅助页 `apiPage`；**自动注入 `addInitScript` 探针**从 `t=0` 采集主线程 `LongTask` 分阶段统计、WebGL/WebGPU 渲染器身份与验证告警、`WebAudio` 只读健康指标，并按 `game.status` 切换 `play` / `review`）。
+- [scripts/playtest_ctl.mjs](./scripts/playtest_ctl.mjs)：轻量 CLI 客户端（`health` / `info` / `set-launch` / `open` / `boot-probe` / `stress-click` / `visual-audit` / `act` / `fps` / `shot` / `sync-save` / `restore-preview` / `reload-save` / `state` / `logs` / `close` / `shutdown`）与单次独立模式 `oneshot`。
+- [scripts/preflight_scan.mjs](./scripts/preflight_scan.mjs)：零依赖只读 ZIP Central Directory 预扫描与特性覆盖矩阵 CLI（Probe E）。
+
+标准单游戏执行链：`preflight_scan.mjs`（批次级一次） → `open`（含自动 LongTask/GPU/Audio 探针，首轮或大包建议带 `--probe-toolbar` 或用 `boot-probe`） → `act` 进入游玩 → `stress-click`（高频连点压力与黑屏/卡死检测） → `visual-audit`（视觉不变量巡检） → 存读档恢复验证 → `health` / `logs`。
 
 ```bash
 SCRIPTS="<retrom-project>/.codex/skills/retrom-batch-playability-test/scripts"
 SESS="/tmp/retrom_w1.json"   # 并发测试时每个 Worker 使用独立 session 文件
+
+# 0. 批次前预扫描 ZIP 目录结构与 0-覆盖盲区（无需解压）
+node "$SCRIPTS/preflight_scan.mjs" --dir "<zips-dir>" --core "<core-id>" --out "$OUT_DIR/preflight.json"
 
 # 1. 启动 Worker 常驻会话（每个 Worker 启动一次并复用整批游戏）
 node "$SCRIPTS/playtest_session.mjs" \
@@ -58,25 +68,30 @@ node "$SCRIPTS/playtest_session.mjs" \
 # 2. 查看游戏配置、启动方案（.retrom/launches）与存档状态
 node "$SCRIPTS/playtest_ctl.mjs" info --session "$SESS" --game-id "$GAME_ID"
 
-# 3. 启动游戏、截首帧 WebP、测初始帧率（自动识别 published->play / pending_review->review）
+# 3. 启动游戏、截首帧 WebP、测初始帧率（自动采集 LongTask / GPU / WebAudio；大包可用 --probe-toolbar 或 boot-probe 测装载期主线程卡死与工具栏响应）
 node "$SCRIPTS/playtest_ctl.mjs" open --session "$SESS" \
-  --game-id "$GAME_ID" --out-dir "$SHOTS_DIR" --boot-timeout 45000 --settle 3000 --fps-ms 2000
+  --game-id "$GAME_ID" --out-dir "$SHOTS_DIR" --boot-timeout 45000 --settle 3000 --fps-ms 2000 --probe-toolbar
+# 或独立调用 Probe A：
+# node "$SCRIPTS/playtest_ctl.mjs" boot-probe --session "$SESS" --game-id "$GAME_ID" --out-dir "$SHOTS_DIR"
 
-# 4. 视觉定位按钮后发送交互、采集实玩帧率与对话截图
+# 4. 视觉定位按钮后进入游玩，执行高频连点压测（Probe B）与视觉不变量巡检（Probe D）
 node "$SCRIPTS/playtest_ctl.mjs" act --session "$SESS" --steps '[
   {"op":"click","x":0.50,"y":0.72},
   {"op":"wait","ms":2500},
-  {"op":"advance","count":4,"intervalMs":500,"mode":"click"},
-  {"op":"fps","durationMs":2500},
   {"op":"shot","name":"02_dialogue"}
 ]'
+node "$SCRIPTS/playtest_ctl.mjs" stress-click --session "$SESS" \
+  --count 25 --interval 180 --x 0.5 --y 0.5 --menu-toggle --settle-ms 500
+node "$SCRIPTS/playtest_ctl.mjs" visual-audit --session "$SESS" --shot-name "02_audit"
 
 # 5. 游戏内存盘后同步并跨重载恢复验证
 node "$SCRIPTS/playtest_ctl.mjs" sync-save --session "$SESS"
 node "$SCRIPTS/playtest_ctl.mjs" reload-save --session "$SESS"      # published (play) 模式
 # 或 review 模式：node "$SCRIPTS/playtest_ctl.mjs" restore-preview --session "$SESS"
 
-# 6. 单款结束释放 WASM 与临时 Run；整批结束务必关闭浏览器
+# 6. 导出 GPU/WebGL 验证告警、LongTask 与 WebAudio 健康指标；单款结束释放资源；整批结束关闭浏览器
+node "$SCRIPTS/playtest_ctl.mjs" health --session "$SESS"
+node "$SCRIPTS/playtest_ctl.mjs" logs --session "$SESS"
 node "$SCRIPTS/playtest_ctl.mjs" close --session "$SESS"
 node "$SCRIPTS/playtest_ctl.mjs" shutdown --session "$SESS"
 ```
@@ -104,7 +119,17 @@ node "$SCRIPTS/playtest_ctl.mjs" shutdown --session "$SESS"
    - 必须同时审阅**宿主页面与游戏 iframe** 产生的全部 `console.error`、`console.warn`（脚本自动在 `consoleErrorsSummary` / `consoleWarningsSummary` 中去重统计并附带 `location` 源码位置）、`pageerror`、HTTP ≥ 400、请求失败、原生弹窗（`alert`/`confirm`）以及核心引擎报错/告警日志，并关联所有关键节点 `.webp` 截图路径。
    - **严禁对 `console.error` / `console.warn` 视而不见**：普查阶段即完整记录去重后的错误/警告样本与次数，并在 Phase 3 逐类核实其实际影响与触发源头。
 
-### 3. 跨核心日志与排查提示
+### 3. 主动缺陷发现探针（Probes A–E）
+
+在常规六维检查之外，脚本内置五类面向“未知隐藏缺陷”的主动探针：
+
+- **Probe A（装载期主线程饿死与工具栏响应，`boot-probe` / `open --probe-toolbar`）**：从 `t=0` 仅在顶层窗口（与跨源隔离 iframe）自动注入 `PerformanceObserver('longtask')`（避免同源主帧/子帧重复计数）并区分 `boot` / `playing` 阶段；启用 `--probe-toolbar` 时在 `内容装载` 期间周期性测量事件循环 ping 与顶部工具栏 `调试信息` 按钮 hit-test/点击延迟，`maxLongTaskMs > 500` 或点击延迟 `> 1000ms` 自动标记 `starvationWarning: true`。启动/恢复完成后自动收起非发布模式默认展开的 `调试信息` 面板与顶部工具栏并在暂停时自动恢复运行，确保首帧与 FPS 不受遮挡。
+- **Probe B（高频连点与菜单切换压测，`stress-click`）**：连续高频推进对话（可选 `--menu-toggle` 穿插右键/Esc 菜单切换）并同步采集 `rAF` 帧率/卡顿帧、窗口内 `longTasksDelta` 与画面变化量；自动检测 `blackSceneStuckTextbox`（上方 68% 场景变黑但下方 30% 对话框仍亮）与 `frozenUnresponsive`（整段连点画面零变化）。
+- **Probe C（WebGL/WebGPU 校验告警与 WebAudio 只读监控，`health` / `logs` / `state`）**：显式暴露 `webglVendor`/`webglRenderer`/`isSwiftShader`/`hardwareAccelerated` 与 `fallback_reason` 防止忽略 SwiftShader 盲区；自动归类 `wgpu`/`WebGL:`/`INVALID_*`/`shader`/`pipeline`/`GL_` 告警至 `gpuValidationWarnings`；只读监测 `AudioBufferSourceNode.start`（统计 `pastDueStarts`，即非零定时 `when < ctx.currentTime - 0.005` 导致的欠载爆音）与 `decodeErrors`/`suspendedCount`（注：使用 AudioWorklet / 流式音频节点的引擎如 BGI `ethornell` 在正常运行时 `totalStarts` 合法为 `0` 且 `contextState: "running"`）。
+- **Probe D（视觉不变量巡检，`visual-audit`）**：轻量 Canvas 2D 回读（对 `preserveDrawingBuffer: false` WebGL 与跨源 iframe 自动回退至内存 compositor 截图解码），在原始画布分辨率检查 exact `0px` 顶/底边以消除缩放导致的 HUD/页脚误报，保守报告 `isAllBlack`/`isAllWhite`/`isLowVariance`、`blackSceneLitBottom`、`uniformBoxCandidates`（多个重复无文字空白选项框）与 `edgeClipHints`，输出带坐标与原因的 `warnings[]` 供人工放大 WebP 核查。
+- **Probe E（预扫描与特性覆盖矩阵，`preflight_scan.mjs`）**：批次开始前零解压读取全部 ZIP Central Directory，输出每包特征与 `zeroCoverageBlindSpots` / `coreRelevantBlindSpots`；传入 `--out <file>` 时将完整报告写入文件并在 stdout 输出精简摘要（需完整输出时加 `--stdout-full`）；传入 `--core-repo` 时自动联动核心静态扫描器（支持 `--scanner-timeout <ms>`，默认 `180000`）。
+
+### 4. 跨核心日志与排查提示
 
 - **KiriKiri (`kirikiri2`)**：引擎输出走 `console.debug("[kirikiri2] ...")`（脚本默认捕获）；`runtime.moduleInfo` 自动暴露 `_startupXp3Path`、`_resourceOverlayFiles` 与 `bookmarkReady`。
 - **BGI (`ethornell`) / WOLF (`wolf_web`) / CatSystem2 / ShiinaRio / Softpal / Artemis / Ren'Py / RPG Maker / TyranoScript**：按需通过 `--log-prefix "<tag1>,<tag2>"` 或 `--log-all` 捕获引擎专用日志；对跨源隔离 iframe（如 RPG Maker MV/MZ、TyranoScript），驱动脚本自动通过 `page.frames()` 定位游戏子帧测量帧率与截取画布。

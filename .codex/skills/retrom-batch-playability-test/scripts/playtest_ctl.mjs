@@ -20,7 +20,7 @@ Usage:
   node ${path.basename(__filename)} <command> [options]
 
 Daemon Commands (requires --session <file> or env RETROM_PLAYTEST_SESSION):
-  health            Check session daemon health, GPU mode, and active run
+  health            Check session daemon health, GPU identity, LongTask, WebAudio & GPU warnings
   info              Fetch admin game metadata, launch schemes, platform options, and saves
                     (--game-id <id>)
   set-launch        Switch a game's launch scheme via PATCH /api/v1/admin/games/{id}
@@ -28,7 +28,16 @@ Daemon Commands (requires --session <file> or env RETROM_PLAYTEST_SESSION):
   open              Create a Run, boot the game, capture 01_boot.webp, and measure initial FPS
                     (--game-id <id> [--core-id <core>] [--purpose auto|review|play]
                      [--save-id <id>] [--out-dir <dir>] [--boot-timeout 45000]
-                     [--settle 3000] [--fps-ms 2000] [--dialog-mode accept|dismiss])
+                     [--settle 3000] [--fps-ms 2000] [--dialog-mode accept|dismiss]
+                     [--probe-toolbar] [--probe-interval 800])
+  boot-probe        Probe A: measure boot/load LongTask starvation + top-toolbar click latency
+                    ([--game-id <id>] [--probe-interval 800] [plus open options])
+  stress-click      Probe B: high-frequency click burst with rAF FPS, stuck-black & frozen checks
+                    ([--count 25] [--interval 180] [--x 0.5] [--y 0.5] [--px]
+                     [--menu-toggle] [--settle-ms 500] [--shot-prefix <label>])
+  visual-audit      Probe D: inspect current canvas for black/white/low-var, black-scene-lit-bottom,
+                    repeated empty choice boxes, and 0-1px text edge clipping
+                    ([--max-width 320] [--shot-name <label>])
   act               Execute a JSON array of interactive steps on the running game
                     (--steps '<json>' | --steps-file <path>)
   fps               Measure real in-frame rAF FPS + GPU renderer ([--duration 2500])
@@ -37,7 +46,8 @@ Daemon Commands (requires --session <file> or env RETROM_PLAYTEST_SESSION):
   sync-save         Reveal Retrom HUD toolbar and click save/sync ([--timeout 15000])
   restore-preview   In review mode, click 恢复预览存档 and wait for fresh runtime boot
   reload-save       In play mode, start a fresh Run using the game's latest server save
-  state             Dump current Retrom UI state, iframe/canvas info, and diagnostics
+  state / status    Dump current Retrom UI state, iframe/canvas info, LongTask, Audio & diagnostics
+  logs              Dump diagnostics, GPU validation warnings, LongTask & WebAudio health
   close             Close current run cleanly (frees WASM memory, deletes temp Run)
   shutdown          Close session daemon and exit Chromium cleanly
 
@@ -45,7 +55,7 @@ One-Shot Command (no daemon required):
   oneshot           Launch Chromium, login, inspect, open game, run optional --steps, and exit
                     (--base-url <url> --game-id <id> [--user <u> --pass <p>]
                      [--core-id <core>] [--purpose auto|review|play] [--out-dir <dir>]
-                     [--steps '<json>'] [--log-prefix <csv>] [--log-all] [--gpu auto])
+                     [--probe-toolbar] [--steps '<json>'] [--log-prefix <csv>] [--log-all] [--gpu auto])
 
 Global Options:
   --out-json <path> Write JSON output to file in addition to stdout
@@ -53,7 +63,7 @@ Global Options:
 `);
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -117,6 +127,42 @@ function parseSteps(flags) {
   return [];
 }
 
+export function buildOpenPayload(flags) {
+  return {
+    gameId: flags['game-id'],
+    ...(flags['core-id'] !== undefined ? { coreId: flags['core-id'] } : {}),
+    purpose: flags.purpose || 'auto',
+    ...(flags['save-id'] ? { saveId: flags['save-id'] } : {}),
+    outDir: flags['out-dir'],
+    bootTimeoutMs: flags['boot-timeout'] ? Number(flags['boot-timeout']) : 45_000,
+    settleMs: flags.settle !== undefined ? Number(flags.settle) : 3_000,
+    measureFpsMs: flags['fps-ms'] !== undefined ? Number(flags['fps-ms']) : 2_000,
+    dialogMode: flags['dialog-mode'] || 'accept',
+    probeToolbar: Boolean(flags['probe-toolbar']),
+    probeIntervalMs: flags['probe-interval'] ? Number(flags['probe-interval']) : 800,
+  };
+}
+
+export function buildStressClickPayload(flags) {
+  return {
+    count: flags.count !== undefined ? Number(flags.count) : 25,
+    intervalMs: flags.interval !== undefined ? Number(flags.interval) : 180,
+    x: flags.x !== undefined ? Number(flags.x) : 0.5,
+    y: flags.y !== undefined ? Number(flags.y) : 0.5,
+    px: Boolean(flags.px),
+    menuToggle: Boolean(flags['menu-toggle']),
+    settleMs: flags['settle-ms'] !== undefined ? Number(flags['settle-ms']) : 500,
+    shotPrefix: typeof flags['shot-prefix'] === 'string' ? flags['shot-prefix'] : null,
+  };
+}
+
+export function buildVisualAuditPayload(flags) {
+  return {
+    maxWidth: flags['max-width'] !== undefined ? Number(flags['max-width']) : 320,
+    saveShotName: typeof flags['shot-name'] === 'string' ? flags['shot-name'] : null,
+  };
+}
+
 async function main() {
   const { cmd, flags } = parseArgs(process.argv.slice(2));
   if (flags.help || !cmd || cmd === 'help') {
@@ -144,17 +190,20 @@ async function main() {
       break;
     case 'open':
       if (!flags['game-id']) throw new Error('--game-id is required');
-      output = await callDaemon(sessionPath, '/open', {
-        gameId: flags['game-id'],
-        ...(flags['core-id'] !== undefined ? { coreId: flags['core-id'] } : {}),
-        purpose: flags.purpose || 'auto',
-        ...(flags['save-id'] ? { saveId: flags['save-id'] } : {}),
-        outDir: flags['out-dir'],
-        bootTimeoutMs: flags['boot-timeout'] ? Number(flags['boot-timeout']) : 45_000,
-        settleMs: flags.settle !== undefined ? Number(flags.settle) : 3_000,
-        measureFpsMs: flags['fps-ms'] !== undefined ? Number(flags['fps-ms']) : 2_000,
-        dialogMode: flags['dialog-mode'] || 'accept',
-      });
+      output = await callDaemon(sessionPath, '/open', buildOpenPayload(flags));
+      break;
+    case 'boot-probe':
+      output = await callDaemon(
+        sessionPath,
+        '/boot-probe',
+        flags['game-id'] ? { ...buildOpenPayload(flags), probeToolbar: true } : {},
+      );
+      break;
+    case 'stress-click':
+      output = await callDaemon(sessionPath, '/stress-click', buildStressClickPayload(flags));
+      break;
+    case 'visual-audit':
+      output = await callDaemon(sessionPath, '/visual-audit', buildVisualAuditPayload(flags));
       break;
     case 'act':
       output = await callDaemon(sessionPath, '/act', { steps: parseSteps(flags) });
@@ -188,7 +237,11 @@ async function main() {
       });
       break;
     case 'state':
+    case 'status':
       output = await callDaemon(sessionPath, '/state', {});
+      break;
+    case 'logs':
+      output = await callDaemon(sessionPath, '/logs', {});
       break;
     case 'close':
       output = await callDaemon(sessionPath, '/close', {});
@@ -219,17 +272,7 @@ async function main() {
       try {
         const initInfo = await harness.init();
         const info = await harness.getGameInfo(flags['game-id']).catch((e) => ({ error: e.message }));
-        const open = await harness.openGame({
-          gameId: flags['game-id'],
-          coreId: flags['core-id'] || undefined,
-          purpose: flags.purpose || 'auto',
-          saveId: flags['save-id'],
-          outDir: flags['out-dir'],
-          bootTimeoutMs: flags['boot-timeout'] ? Number(flags['boot-timeout']) : 45_000,
-          settleMs: flags.settle !== undefined ? Number(flags.settle) : 3_000,
-          measureFpsMs: flags['fps-ms'] !== undefined ? Number(flags['fps-ms']) : 2_000,
-          dialogMode: flags['dialog-mode'] || 'accept',
-        });
+        const open = await harness.openGame(buildOpenPayload(flags));
         const steps = parseSteps(flags);
         const act = open.ok && steps.length ? await harness.runSteps(steps) : null;
         output = { init: initInfo, info, open, act };
@@ -251,7 +294,10 @@ async function main() {
   console.log(JSON.stringify(output, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.stack : String(err));
-  process.exit(1);
-});
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isMain) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.stack : String(err));
+    process.exit(1);
+  });
+}

@@ -37,8 +37,45 @@
     "frames": 150,
     "gpu_mode": "egl",
     "hardware_accelerated": true,
+    "is_swiftshader": false,
+    "webgl_vendor": "Google Inc. (Intel)",
     "webgl_renderer": "ANGLE (...)",
     "title_avg_fps": 60.0
+  },
+  "boot_probe": {
+    "maxLongTaskMs": 142.3,
+    "totalLongTaskMs": 310.5,
+    "countOver200ms": 0,
+    "countOver500ms": 0,
+    "toolbarClicksOk": 2,
+    "toolbarClicksTotal": 2,
+    "toolbarMedianMs": 42.0,
+    "toolbarMaxMs": 55.0,
+    "starvationWarning": false
+  },
+  "stress_click": {
+    "clicksSent": 25,
+    "fps": { "avg": 58.4, "min": 49.0, "p50": 16.7, "p95": 19.2, "maxFrameMs": 38.4, "hitchesOver50ms": 0 },
+    "blackSceneStuckTextbox": false,
+    "frozenUnresponsive": false
+  },
+  "visual_audit": {
+    "isAllBlack": false,
+    "isAllWhite": false,
+    "isLowVariance": false,
+    "blackSceneLitBottom": false,
+    "uniformBoxCandidates": [],
+    "edgeClipHints": [],
+    "warnings": []
+  },
+  "audio_health": {
+    "contextState": "running",
+    "totalStarts": 42,
+    "pastDueStarts": 0,
+    "suspendedCount": 0,
+    "decodeErrors": 0,
+    "audioWarning": false,
+    "notes": "注：使用流式音频节点（AudioWorklet/ScriptProcessor，如 BGI ethornell）的核心正常运行时 totalStarts 合法为 0。"
   },
   "patch_mount": {
     "status": "pass",
@@ -77,11 +114,13 @@
     "severity": "none",
     "console_error_count": 0,
     "console_warning_count": 0,
+    "gpu_validation_warning_count": 0,
     "page_error_count": 0,
     "http_error_count": 0,
     "request_failed_count": 0,
     "console_errors": [],
     "console_warnings": [],
+    "gpu_validation_warnings": [],
     "page_errors": [],
     "http_errors": [],
     "failed_requests": [],
@@ -142,4 +181,17 @@
 | `sync_save` | `{"op":"sync_save"}` | 唤出 Retrom 顶部工具栏并点击 `同步存档` / `创建存档` |
 | `restore_preview` | `{"op":"restore_preview"}` | `review` 模式下点击 `恢复预览存档` 并等待核心全新重启 |
 | `reload_save` | `{"op":"reload_save"}` | `play` 模式下以最新服务端存档新建 Run 并重新启动验证跨重载恢复 |
-| `state` | `{"op":"state"}` | 导出当前 Retrom UI、iframe/canvas 信息与累计诊断日志 |
+| `state` | `{"op":"state"}` | 导出当前 Retrom UI、iframe/canvas 信息、LongTask/Audio 健康与诊断日志 |
+| `visual_audit` | `{"op":"visual_audit","maxWidth":320,"shotName":"02_audit"}` | 执行 Probe D 视觉不变量巡检（黑/白/低方差、上黑下亮、重复空白选项框、0–1px 边缘裁剪） |
+| `stress_click` | `{"op":"stress_click","count":25,"intervalMs":180,"menuToggle":true}` | 执行 Probe B 高频连点压测与 `rAF` 帧率/黑屏卡死/无响应检测 |
+| `boot_probe` | `{"op":"boot_probe"}` | 执行 Probe A 实时事件循环、工具栏响应延迟与 LongTask 汇总 |
+
+## 4. 主动探针 CLI 指令速查
+
+| 命令 | 示例参数 | 用途 |
+|---|---|---|
+| `preflight_scan.mjs` | `--dir <zips> [--core <id>] [--core-repo <path>] [--out report.json] [--scanner-timeout 180000]` | Probe E：零解压读取 ZIP CD，生成特性覆盖矩阵、0 覆盖盲区并联动核心静态扫描器（带 `--out` 时 stdout 仅输出精简摘要） |
+| `playtest_ctl.mjs boot-probe` | `--session <f> [--game-id <id>] [--probe-interval 800]` | Probe A：装载期主线程 LongTask 饿死与顶部 `调试信息` 按钮响应延迟检测 |
+| `playtest_ctl.mjs stress-click` | `--session <f> --count 25 --interval 180 [--menu-toggle]` | Probe B：高频连点压测、`rAF` 帧率/卡顿帧、`blackSceneStuckTextbox` 与无响应检测 |
+| `playtest_ctl.mjs visual-audit` | `--session <f> [--max-width 320] [--shot-name <label>]` | Probe D：Canvas 2D / compositor 视觉不变量巡检与保守 `warnings[]` 输出 |
+| `playtest_ctl.mjs health` / `logs` | `--session <f>` | Probe C：输出 GPU/SwiftShader 身份、`gpuValidationWarnings`、`longTasks` 与 `audioHealth` |

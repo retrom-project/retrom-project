@@ -24,6 +24,17 @@ import {
   attachTelemetry,
   parseViewport,
 } from '../../retrom-playwright-browser/scripts/pw_browser.mjs';
+import {
+  buildInitProbeScript,
+  buildGpuTelemetry,
+  classifyGpuValidationWarning,
+  aggregateLongTaskSnapshots,
+  computeLongTaskDelta,
+  aggregateAudioSnapshots,
+  summarizeLatencies,
+  evaluateStressClickSamples,
+  computeVisualAuditFromRgba,
+} from './probe_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -151,7 +162,10 @@ async function analyzeImageLuma(pngPath) {
       height: Number(hStr) || null,
       luma_mean: Number.isFinite(mean) ? Math.round(mean * 10000) / 10000 : null,
       luma_std: Number.isFinite(std) ? Math.round(std * 10000) / 10000 : null,
-      is_black_screen: Number.isFinite(mean) && Number.isFinite(std) ? (mean < 0.008 && std < 0.008) : null,
+      // Treat near-zero mean (< 0.005) as black even if a tiny top-center Retrom HUD grab pill raises std slightly.
+      is_black_screen: Number.isFinite(mean) && Number.isFinite(std)
+        ? (mean < 0.005 || (mean < 0.008 && std < 0.008))
+        : null,
       is_uniform_screen: Number.isFinite(std) ? std < 0.005 : null,
     };
   } catch {
@@ -206,6 +220,8 @@ export class PlaytestHarness {
     this.consoleWarnMap = new Map();
     this.consoleErrorSamples = [];
     this.consoleWarnSamples = [];
+    this.gpuValidationWarnMap = new Map();
+    this.lastBootProbe = null;
     this.dialogs = [];
     this.saveApiEvents = [];
     this.shotCounter = 0;
@@ -227,6 +243,9 @@ export class PlaytestHarness {
     // this.page, and avoids SPA client-side redirects destroying execution context.
     this.apiPage = await this.context.newPage();
     this.page = await this.context.newPage();
+    // Auto-inject Probe A (LongTask), Probe C (WebAudio read-only telemetry), and Probe D (Visual audit helper)
+    // across main page + all same-origin child frames starting at t=0.
+    await this.page.addInitScript(buildInitProbeScript());
     this.telemetry = attachTelemetry(this.page);
 
     this.page.on('console', (msg) => {
@@ -253,6 +272,26 @@ export class PlaytestHarness {
         samples.push({ ts: now, text: clipped, location });
         if (samples.length > 200) {
           samples.splice(0, samples.length - 150);
+        }
+
+        const gpuWarn = classifyGpuValidationWarning(clipped);
+        if (gpuWarn) {
+          const gKey = `${gpuWarn.category}@@${clipped}`;
+          const gExisting = this.gpuValidationWarnMap.get(gKey);
+          if (gExisting) {
+            gExisting.count += 1;
+            gExisting.lastTs = now;
+          } else if (this.gpuValidationWarnMap.size < 100) {
+            this.gpuValidationWarnMap.set(gKey, {
+              category: gpuWarn.category,
+              level: type,
+              text: clipped,
+              count: 1,
+              firstTs: now,
+              lastTs: now,
+              location,
+            });
+          }
         }
       }
 
@@ -302,14 +341,57 @@ export class PlaytestHarness {
       }
     }
 
+    const gpu = this.getGpuTelemetry();
     return {
       gpu_mode: this.session.gpuMode,
       hardware_accelerated: this.session.hardwareAccelerated,
       webgl_renderer: this.session.webgl?.renderer || null,
       webgl_vendor: this.session.webgl?.vendor || null,
-      fallback_reason: this.session.fallbackReason,
+      webglVendor: gpu.webglVendor,
+      webglRenderer: gpu.webglRenderer,
+      isSwiftShader: gpu.isSwiftShader,
+      hardwareAccelerated: gpu.hardwareAccelerated,
+      gpu,
+      fallback_reason: gpu.fallbackReason,
       logged_in: this.loggedIn,
     };
+  }
+
+  getGpuTelemetry() {
+    return buildGpuTelemetry({
+      gpuMode: this.session?.gpuMode || null,
+      requestedGpu: this.session?.requestedGpu || this.gpu || null,
+      hardwareAccelerated: this.session?.hardwareAccelerated,
+      fallbackReason: this.session?.fallbackReason || null,
+      dri: this.session?.dri || null,
+      webgl: this.session?.webgl || {},
+    });
+  }
+
+  async setProbePhase(phase) {
+    if (!this.page) return;
+    const frames = this.page.frames();
+    await Promise.all(frames.map((f) => f.evaluate((p) => {
+      window.__retromProbe?.setPhase?.(p);
+    }, phase).catch(() => {})));
+  }
+
+  async collectLongTasks() {
+    if (!this.page) return aggregateLongTaskSnapshots([]);
+    const frames = this.page.frames();
+    const snapshots = await Promise.all(frames.map((f) => f.evaluate(() => {
+      return window.__retromProbe?.getLongTasks?.() || null;
+    }).catch(() => null)));
+    return aggregateLongTaskSnapshots(snapshots.filter(Boolean));
+  }
+
+  async collectAudioHealth() {
+    if (!this.page) return aggregateAudioSnapshots([]);
+    const frames = this.page.frames();
+    const snapshots = await Promise.all(frames.map((f) => f.evaluate(() => {
+      return window.__retromProbe?.getAudioHealth?.() || null;
+    }).catch(() => null)));
+    return aggregateAudioSnapshots(snapshots.filter(Boolean));
   }
 
   resetLogs() {
@@ -320,6 +402,8 @@ export class PlaytestHarness {
     this.consoleWarnMap.clear();
     this.consoleErrorSamples = [];
     this.consoleWarnSamples = [];
+    this.gpuValidationWarnMap.clear();
+    this.lastBootProbe = null;
     this.dialogs = [];
     this.saveApiEvents = [];
     this.shotCounter = 0;
@@ -480,6 +564,8 @@ export class PlaytestHarness {
     settleMs = 3_000,
     measureFpsMs = 2_000,
     dialogMode = 'accept',
+    probeToolbar = false,
+    probeIntervalMs = 800,
   }) {
     await this.closeRun();
     this.resetLogs();
@@ -509,6 +595,7 @@ export class PlaytestHarness {
         stage: 'create_run',
         status: runRes.status,
         error: runRes.data,
+        gpu: this.getGpuTelemetry(),
         telemetry: this.getDiagnostics(),
       };
     }
@@ -520,11 +607,20 @@ export class PlaytestHarness {
     const bootStart = Date.now();
     await this.page.goto(playUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 
-    const bootResult = await this.waitForBoot(bootTimeoutMs);
+    const bootResult = await this.waitForBoot(bootTimeoutMs, {
+      probeToolbar: Boolean(probeToolbar),
+      probeIntervalMs: Number(probeIntervalMs) || 800,
+    });
     const bootMs = Date.now() - bootStart;
 
-    if (bootResult.status === 'running' && settleMs > 0) {
-      await this.page.waitForTimeout(settleMs);
+    if (bootResult.status === 'running') {
+      await this.setProbePhase('playing');
+      // Always close default-open debug panels (RETROM_MODE=test), hide toolbar, and resume if paused
+      // BEFORE settleMs, 01_boot.webp capture, and initial FPS sampling.
+      await this.ensureCleanGameplayViewport();
+      if (settleMs > 0) {
+        await this.page.waitForTimeout(settleMs);
+      }
     }
 
     const shotName = saveId ? '01_restored_boot' : '01_boot';
@@ -535,7 +631,37 @@ export class PlaytestHarness {
       fps = await this.measureGameFps(measureFpsMs);
     }
 
-    const runtime = await this.inspectRuntime();
+    const [runtime, longTasks, audioHealth] = await Promise.all([
+      this.inspectRuntime(),
+      this.collectLongTasks(),
+      this.collectAudioHealth(),
+    ]);
+
+    const toolbarMetrics = bootResult.toolbarProbe || null;
+    const bootProbe = toolbarMetrics
+      ? {
+        ...toolbarMetrics,
+        maxLongTaskMs: longTasks.maxLongTaskMs,
+        totalLongTaskMs: longTasks.totalLongTaskMs,
+        countOver200ms: longTasks.countOver200ms,
+        countOver500ms: longTasks.countOver500ms,
+        byPhase: longTasks.byPhase,
+        starvationWarning: Boolean(
+          longTasks.maxLongTaskMs > 500 ||
+          (toolbarMetrics.toolbarMaxMs !== null && toolbarMetrics.toolbarMaxMs > 1000) ||
+          (toolbarMetrics.toolbarClicksTotal > 0 && toolbarMetrics.toolbarClicksOk < toolbarMetrics.toolbarClicksTotal),
+        ),
+      }
+      : {
+        maxLongTaskMs: longTasks.maxLongTaskMs,
+        totalLongTaskMs: longTasks.totalLongTaskMs,
+        countOver200ms: longTasks.countOver200ms,
+        countOver500ms: longTasks.countOver500ms,
+        byPhase: longTasks.byPhase,
+        starvationWarning: longTasks.starvationWarning,
+      };
+    this.lastBootProbe = bootProbe;
+
     return {
       ok: bootResult.status === 'running',
       bootStatus: bootResult.status,
@@ -547,29 +673,312 @@ export class PlaytestHarness {
       coreId: run.coreId || resolvedCore || null,
       saveId: saveId || null,
       extinfo: run.extinfo || null,
+      gpu: this.getGpuTelemetry(),
       screenshot: shot,
       fps,
+      longTasks,
+      bootProbe,
+      audioHealth,
       runtime,
       telemetry: this.getDiagnostics(),
     };
   }
 
-  async waitForBoot(timeoutMs = 45_000) {
+  async probeEventLoopPing() {
+    const t0 = Date.now();
+    try {
+      const inner = await this.page.evaluate(() => new Promise((resolve) => {
+        const s = performance.now();
+        setTimeout(() => {
+          resolve({ timerDriftMs: Math.round((performance.now() - s) * 10) / 10 });
+        }, 0);
+      }));
+      const roundtripMs = Date.now() - t0;
+      return {
+        ok: true,
+        roundtripMs,
+        timerDriftMs: inner?.timerDriftMs ?? null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        roundtripMs: Date.now() - t0,
+        timerDriftMs: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async probeToolbarClickOnce({ duringLoading = false, loadingText = null } = {}) {
+    const ts = Date.now();
+    try {
+      await this.page.mouse.move(Math.round(this.viewport.width / 2), 6);
+      const handle = this.page.locator('.player-hud-handle').first();
+      if (await handle.isVisible().catch(() => false)) {
+        await handle.hover({ timeout: 800 }).catch(() => {});
+      }
+      // Allow the 160ms toolbar slide-in CSS transition to complete before hit-testing.
+      await this.page.waitForTimeout(220);
+      const btn = this.page.locator('.player-control.player-debug-control').first();
+      const visible = await btn.isVisible().catch(() => false);
+      if (!visible) {
+        return {
+          ts,
+          duringLoading,
+          loadingText,
+          visible: false,
+          hitTestOk: false,
+          ok: false,
+          skipped: true,
+          latencyMs: null,
+          reason: 'debug_button_not_visible',
+        };
+      }
+      const info = await btn.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const topEl = document.elementFromPoint(cx, cy);
+        const hitTestOk = Boolean(topEl && (topEl === el || el.contains(topEl)));
+        return {
+          cx,
+          cy,
+          hitTestOk,
+          pressedBefore: el.getAttribute('aria-pressed'),
+        };
+      });
+
+      const clickStart = Date.now();
+      await this.page.mouse.click(info.cx, info.cy, { delay: 10 });
+      const targetPressed = info.pressedBefore === 'true' ? 'false' : 'true';
+      let flipped = false;
+      const waitDeadline = Date.now() + 2500;
+      while (Date.now() < waitDeadline) {
+        const cur = await btn.getAttribute('aria-pressed').catch(() => null);
+        if (cur === targetPressed) {
+          flipped = true;
+          break;
+        }
+        await this.page.waitForTimeout(25);
+      }
+      const latencyMs = Date.now() - clickStart;
+      const pressedAfter = await btn.getAttribute('aria-pressed').catch(() => null);
+      return {
+        ts,
+        duringLoading,
+        loadingText,
+        visible: true,
+        hitTestOk: info.hitTestOk,
+        ok: flipped && info.hitTestOk,
+        skipped: false,
+        latencyMs,
+        pressedBefore: info.pressedBefore,
+        pressedAfter,
+      };
+    } catch (err) {
+      return {
+        ts,
+        duringLoading,
+        loadingText,
+        visible: false,
+        hitTestOk: false,
+        ok: false,
+        skipped: false,
+        latencyMs: Date.now() - ts,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async ensureCleanGameplayViewport() {
+    try {
+      const btn = this.page.locator('.player-control.player-debug-control').first();
+      // 1. Close 调试信息 if open (default-open in RETROM_MODE=test or left open by even-count boot-probe clicks)
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const pressed = await btn.getAttribute('aria-pressed').catch(() => null);
+        if (pressed !== 'true') break;
+        await this.page.mouse.move(Math.round(this.viewport.width / 2), 6);
+        const handle = this.page.locator('.player-hud-handle').first();
+        if (await handle.isVisible().catch(() => false)) {
+          await handle.hover({ timeout: 800 }).catch(() => {});
+        }
+        await this.page.waitForTimeout(220);
+        await btn.click({ force: true, timeout: 1500 }).catch(() => {});
+        const deadline = Date.now() + 1200;
+        while (Date.now() < deadline) {
+          const cur = await btn.getAttribute('aria-pressed').catch(() => null);
+          if (cur === 'false') break;
+          await this.page.waitForTimeout(40);
+        }
+      }
+
+      // 2. Move pointer cleanly off the top hover zone so toolbar retracts
+      await this.page.mouse.move(Math.round(this.viewport.width / 2), Math.round(this.viewport.height / 2));
+      await this.page.waitForTimeout(200);
+
+      // 3. Dismiss toolbar backdrop if still present
+      const dismiss = this.page.locator('.player-hud-dismiss').first();
+      if (await dismiss.isVisible().catch(() => false)) {
+        await dismiss.click({ force: true, timeout: 1000 }).catch(() => {});
+        await this.page.waitForTimeout(200);
+      }
+
+      // 4. Resume game if toolbar interaction left the player paused (已暂停)
+      const pauseOverlay = this.page.locator('.player-pause-overlay.is-visible').first();
+      if (await pauseOverlay.isVisible().catch(() => false)) {
+        await pauseOverlay.click({ force: true, timeout: 1500 }).catch(() => {});
+        const resumeDeadline = Date.now() + 1500;
+        while (Date.now() < resumeDeadline) {
+          if (!(await pauseOverlay.isVisible().catch(() => false))) break;
+          await this.page.waitForTimeout(50);
+        }
+      }
+
+      // Wait briefly for 150-180ms panel/toolbar fade-out transitions to settle
+      await this.page.waitForTimeout(200);
+    } catch {
+      // Ignore cleanup failures.
+    }
+  }
+
+  async ensureDebugPanelClosed() {
+    await this.ensureCleanGameplayViewport();
+  }
+
+  async waitForBoot(timeoutMs = 45_000, { probeToolbar = false, probeIntervalMs = 800 } = {}) {
     const deadline = Date.now() + timeoutMs;
+    const pingSamples = [];
+    const toolbarSamples = [];
+    let lastProbeAt = 0;
+
     while (Date.now() < deadline) {
       const state = await this.inspectRuntime();
       if (state.failureText) {
-        return { status: 'failed', error: state.failureText };
+        if (probeToolbar) await this.ensureDebugPanelClosed();
+        return {
+          status: 'failed',
+          error: state.failureText,
+          toolbarProbe: probeToolbar ? this._summarizeToolbarProbe(toolbarSamples, pingSamples) : null,
+        };
       }
       if (state.hasCanvas && state.canvasBox && state.canvasBox.width > 10 && state.canvasBox.height > 10 && !state.loadingVisible) {
-        return { status: 'running', error: null };
+        if (probeToolbar) {
+          // If boot completed before a toolbar click could be sampled during loading, do one quick verification sample.
+          const attempted = toolbarSamples.filter((s) => !s.skipped);
+          if (attempted.length === 0) {
+            const ping = await this.probeEventLoopPing();
+            pingSamples.push(ping);
+            const clickRes = await this.probeToolbarClickOnce({ duringLoading: false, loadingText: null });
+            toolbarSamples.push(clickRes);
+          }
+          await this.ensureDebugPanelClosed();
+        }
+        return {
+          status: 'running',
+          error: null,
+          toolbarProbe: probeToolbar ? this._summarizeToolbarProbe(toolbarSamples, pingSamples) : null,
+        };
       }
-      await this.page.waitForTimeout(350);
+
+      if (probeToolbar && Date.now() - lastProbeAt >= Math.max(250, probeIntervalMs)) {
+        lastProbeAt = Date.now();
+        const ping = await this.probeEventLoopPing();
+        pingSamples.push(ping);
+        const clickRes = await this.probeToolbarClickOnce({
+          duringLoading: Boolean(state.loadingVisible),
+          loadingText: state.loadingText || null,
+        });
+        toolbarSamples.push(clickRes);
+      }
+      await this.page.waitForTimeout(probeToolbar ? 200 : 350);
     }
+
+    if (probeToolbar) await this.ensureDebugPanelClosed();
     const finalState = await this.inspectRuntime();
     return {
       status: finalState.failureText ? 'failed' : 'timeout',
       error: finalState.failureText || `Timed out waiting for game canvas (loading=${finalState.loadingText || 'unknown'})`,
+      toolbarProbe: probeToolbar ? this._summarizeToolbarProbe(toolbarSamples, pingSamples) : null,
+    };
+  }
+
+  _summarizeToolbarProbe(toolbarSamples = [], pingSamples = []) {
+    const attempted = toolbarSamples.filter((s) => !s.skipped);
+    const okClicks = attempted.filter((s) => s.ok);
+    const latencies = attempted.map((s) => s.latencyMs).filter((v) => typeof v === 'number');
+    const latSummary = summarizeLatencies(latencies);
+    const pingRoundtrips = pingSamples.filter((p) => p.ok).map((p) => p.roundtripMs);
+    const pingDrifts = pingSamples.filter((p) => p.ok && typeof p.timerDriftMs === 'number').map((p) => p.timerDriftMs);
+    return {
+      toolbarClicksOk: okClicks.length,
+      toolbarClicksTotal: attempted.length,
+      toolbarClicksOkTotal: `${okClicks.length}/${attempted.length}`,
+      toolbarMedianMs: latSummary.medianMs,
+      toolbarMaxMs: latSummary.maxMs,
+      toolbarSamples: toolbarSamples.slice(-20),
+      eventLoopPing: {
+        roundtrip: summarizeLatencies(pingRoundtrips),
+        timerDrift: summarizeLatencies(pingDrifts),
+        failures: pingSamples.filter((p) => !p.ok).length,
+      },
+    };
+  }
+
+  async bootProbe(options = {}) {
+    if (options.gameId) {
+      const openResult = await this.openGame({
+        ...options,
+        probeToolbar: true,
+        probeIntervalMs: options.probeIntervalMs ? Number(options.probeIntervalMs) : 800,
+      });
+      return {
+        ok: openResult.ok,
+        mode: 'open_with_probe',
+        bootStatus: openResult.bootStatus,
+        bootMs: openResult.bootMs,
+        ...(openResult.bootProbe || {}),
+        gpu: openResult.gpu,
+        audioHealth: openResult.audioHealth,
+        open: openResult,
+      };
+    }
+
+    // Live probe on an already-open page
+    const pingSamples = [];
+    const toolbarSamples = [];
+    const state = await this.inspectRuntime();
+    for (let i = 0; i < 2; i += 1) {
+      pingSamples.push(await this.probeEventLoopPing());
+      toolbarSamples.push(await this.probeToolbarClickOnce({
+        duringLoading: Boolean(state.loadingVisible),
+        loadingText: state.loadingText || null,
+      }));
+      await this.page.waitForTimeout(120);
+    }
+    await this.ensureDebugPanelClosed();
+    const [longTasks, audioHealth] = await Promise.all([
+      this.collectLongTasks(),
+      this.collectAudioHealth(),
+    ]);
+    const tb = this._summarizeToolbarProbe(toolbarSamples, pingSamples);
+    const starvationWarning = Boolean(
+      longTasks.maxLongTaskMs > 500 ||
+      (tb.toolbarMaxMs !== null && tb.toolbarMaxMs > 1000) ||
+      (tb.toolbarClicksTotal > 0 && tb.toolbarClicksOk < tb.toolbarClicksTotal),
+    );
+    return {
+      ok: true,
+      mode: 'live_probe',
+      maxLongTaskMs: longTasks.maxLongTaskMs,
+      totalLongTaskMs: longTasks.totalLongTaskMs,
+      countOver200ms: longTasks.countOver200ms,
+      countOver500ms: longTasks.countOver500ms,
+      byPhase: longTasks.byPhase,
+      ...tb,
+      starvationWarning,
+      gpu: this.getGpuTelemetry(),
+      audioHealth,
+      telemetry: this.getDiagnostics(),
     };
   }
 
@@ -847,12 +1256,335 @@ export class PlaytestHarness {
       requestAnimationFrame(step);
     }), clamped);
 
+    const gpu = this.getGpuTelemetry();
     return {
       ...stats,
       in_iframe: inIframe,
       gpu_mode: this.session?.gpuMode || null,
       hardware_accelerated: this.session?.hardwareAccelerated ?? null,
       webgl_renderer: this.session?.webgl?.renderer || null,
+      webglVendor: gpu.webglVendor,
+      webglRenderer: gpu.webglRenderer,
+      isSwiftShader: gpu.isSwiftShader,
+      hardwareAccelerated: gpu.hardwareAccelerated,
+    };
+  }
+
+  async auditCanvasVisual({ maxWidth = 320, saveShotName = null } = {}) {
+    const clampedW = Math.max(64, Math.min(640, Number(maxWidth) || 320));
+    let audit = null;
+
+    // 1. Try fast in-page direct Canvas 2D readback on game frame
+    try {
+      const frame = await this.getGameFrame();
+      const direct = await frame.evaluate((mw) => {
+        if (window.__retromProbe?.auditCanvas) {
+          return window.__retromProbe.auditCanvas(mw);
+        }
+        return { ok: false, reason: 'probe_not_installed' };
+      }, clampedW);
+      // Protect against WebGL preserveDrawingBuffer:false returning cleared/empty backbuffers:
+      // only trust direct readback if it succeeded with non-empty alpha and non-black content.
+      if (direct && direct.ok && direct.alphaMean >= 0.05 && !direct.isAllBlack) {
+        audit = direct;
+      }
+    } catch {
+      // Fall through to compositor screenshot readback.
+    }
+
+    // 2. Fallback: in-memory compositor screenshot decoded via apiPage Canvas 2D
+    //    (100% reliable for WebGL preserveDrawingBuffer:false, WebGPU, and cross-origin iframes).
+    if (!audit) {
+      const box = await this.getCanvasBox();
+      if (!box) {
+        return { ok: false, reason: 'canvas_unavailable', warnings: [] };
+      }
+      const clip = {
+        x: Math.max(0, box.x),
+        y: Math.max(0, box.y),
+        width: Math.max(1, Math.min(box.width, this.viewport.width - Math.max(0, box.x))),
+        height: Math.max(1, Math.min(box.height, this.viewport.height - Math.max(0, box.y))),
+      };
+      const pngBuf = await this.page.screenshot({ clip, type: 'png' });
+      const b64 = pngBuf.toString('base64');
+      // CSP-safe PNG decode in apiPage (no eval / new Function): returns downsampled RGBA
+      // PLUS native-resolution 2px top/bottom edge strips so 4x downscale never triggers false edge-clip hints.
+      const decoded = await this.apiPage.evaluate(async ({ base64Png, mw }) => {
+        const toB64 = (u8) => {
+          const chunks = [];
+          for (let i = 0; i < u8.length; i += 32768) {
+            chunks.push(String.fromCharCode(...u8.subarray(i, i + 32768)));
+          }
+          return btoa(chunks.join(''));
+        };
+        const bin = atob(base64Png);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: 'image/png' });
+        const bitmap = await createImageBitmap(blob);
+        const origW = bitmap.width;
+        const origH = bitmap.height;
+        const scale = Math.min(1, mw / origW);
+        const tw = Math.max(16, Math.round(origW * scale));
+        const th = Math.max(16, Math.round(origH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(bitmap, 0, 0, tw, th);
+        const img = ctx.getImageData(0, 0, tw, th);
+
+        let topStripBase64 = null;
+        let bottomStripBase64 = null;
+        if (origW >= 64 && origH >= 48) {
+          const stripCanvas = document.createElement('canvas');
+          stripCanvas.width = origW;
+          stripCanvas.height = 2;
+          const sctx = stripCanvas.getContext('2d', { willReadFrequently: true });
+          if (sctx) {
+            sctx.drawImage(bitmap, 0, 0, origW, 2, 0, 0, origW, 2);
+            topStripBase64 = toB64(sctx.getImageData(0, 0, origW, 2).data);
+            sctx.clearRect(0, 0, origW, 2);
+            sctx.drawImage(bitmap, 0, origH - 2, origW, 2, 0, 0, origW, 2);
+            bottomStripBase64 = toB64(sctx.getImageData(0, 0, origW, 2).data);
+          }
+        }
+        bitmap.close?.();
+        return {
+          origW,
+          origH,
+          tw,
+          th,
+          rgbaBase64: toB64(img.data),
+          topStripBase64,
+          bottomStripBase64,
+        };
+      }, { base64Png: b64, mw: clampedW });
+      const rgbaBuf = Buffer.from(decoded.rgbaBase64, 'base64');
+      const nativeEdgeStrips = (decoded.topStripBase64 && decoded.bottomStripBase64)
+        ? {
+          width: decoded.origW,
+          stripHeight: 2,
+          topRgba: Buffer.from(decoded.topStripBase64, 'base64'),
+          bottomRgba: Buffer.from(decoded.bottomStripBase64, 'base64'),
+        }
+        : null;
+      audit = {
+        ok: true,
+        source: 'compositor_screenshot',
+        canvasPixels: { width: decoded.origW, height: decoded.origH },
+        ...computeVisualAuditFromRgba(rgbaBuf, decoded.tw, decoded.th, {
+          nativeHeight: decoded.origH,
+          nativeEdgeStrips,
+          skipDownscaledEdgeClip: true,
+        }),
+      };
+    }
+
+    if (saveShotName) {
+      audit.screenshot = await this.captureShot(saveShotName, { fullPage: false });
+    }
+    return audit;
+  }
+
+  async stressClick({
+    count = 25,
+    intervalMs = 180,
+    x = 0.5,
+    y = 0.5,
+    px = false,
+    menuToggle = false,
+    settleMs = 500,
+    shotPrefix = null,
+  } = {}) {
+    const totalClicks = Math.max(1, Math.min(200, Number(count) || 25));
+    const stepInterval = Math.max(20, Math.min(5000, Number(intervalMs) || 180));
+    const settleWait = Math.max(0, Math.min(10_000, Number(settleMs) ?? 500));
+    const pt = await this.resolvePoint(x ?? 0.5, y ?? 0.5, Boolean(px));
+
+    const diagBefore = this.getDiagnostics();
+    const longBefore = await this.collectLongTasks();
+    const frame = await this.getGameFrame();
+
+    const takeCompactSample = async (tag, clickIndex) => {
+      const res = await this.auditCanvasVisual({ maxWidth: 160 });
+      if (!res.ok) return { tag, clickIndex, ok: false };
+      return {
+        tag,
+        clickIndex,
+        ok: true,
+        source: res.source,
+        overallLumaMean: res.lumaMean,
+        upperLumaMean: res.upperLumaMean,
+        lowerLumaMean: res.lowerLumaMean,
+        pixelHash: res.pixelHash,
+        blackSceneLitBottom: res.blackSceneLitBottom,
+        isAllBlack: res.isAllBlack,
+      };
+    };
+
+    const samples = [];
+    samples.push(await takeCompactSample('before', 0));
+
+    // Start continuous in-frame rAF sampler for the entire burst
+    await frame.evaluate(() => {
+      if (window.__retromStressRaf?.id) cancelAnimationFrame(window.__retromStressRaf.id);
+      const state = {
+        running: true,
+        start: 0,
+        last: 0,
+        deltas: [],
+        timestamps: [],
+        id: 0,
+      };
+      const tick = (now) => {
+        if (!state.running) return;
+        if (!state.start) {
+          state.start = now;
+          state.last = now;
+          state.timestamps.push(now);
+        } else {
+          state.deltas.push(now - state.last);
+          state.timestamps.push(now);
+          state.last = now;
+        }
+        state.id = requestAnimationFrame(tick);
+      };
+      window.__retromStressRaf = state;
+      state.id = requestAnimationFrame(tick);
+    }).catch(() => {});
+
+    const sampleCheckpoints = new Set([
+      Math.max(1, Math.round(totalClicks * 0.25)),
+      Math.max(1, Math.round(totalClicks * 0.5)),
+      Math.max(1, Math.round(totalClicks * 0.75)),
+    ]);
+    const menuMid = Math.max(2, Math.floor(totalClicks / 2));
+    let menuTogglesExecuted = 0;
+
+    for (let i = 1; i <= totalClicks; i += 1) {
+      await this.page.mouse.click(pt.x, pt.y, { delay: 25 });
+      if (menuToggle && i === menuMid) {
+        await this.page.waitForTimeout(Math.min(150, stepInterval));
+        await this.page.mouse.click(pt.x, pt.y, { button: 'right', delay: 25 });
+        await this.page.waitForTimeout(Math.max(200, stepInterval));
+        await this.page.keyboard.press('Escape').catch(() => {});
+        await this.page.waitForTimeout(Math.min(150, stepInterval));
+        menuTogglesExecuted += 1;
+      }
+      if (sampleCheckpoints.has(i)) {
+        samples.push(await takeCompactSample(`mid_${i}`, i));
+      }
+      if (i < totalClicks) {
+        await this.page.waitForTimeout(stepInterval);
+      }
+    }
+
+    // Stop continuous rAF sampler and compute FPS statistics
+    const rafFps = await frame.evaluate(() => {
+      const state = window.__retromStressRaf;
+      if (!state) return null;
+      state.running = false;
+      if (state.id) cancelAnimationFrame(state.id);
+      const deltas = state.deltas || [];
+      const timestamps = state.timestamps || [];
+      const totalMs = timestamps.length >= 2 ? Math.max(1, timestamps[timestamps.length - 1] - timestamps[0]) : 1;
+      const sorted = [...deltas].sort((a, b) => a - b);
+      const pick = (q) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0;
+      const avgFps = deltas.length / (totalMs / 1000);
+      const bucketFps = [];
+      if (timestamps.length >= 2) {
+        let bStart = timestamps[0];
+        let bFrames = 0;
+        for (let i = 1; i < timestamps.length; i += 1) {
+          bFrames += 1;
+          const elapsed = timestamps[i] - bStart;
+          if (elapsed >= 500) {
+            bucketFps.push(bFrames / (elapsed / 1000));
+            bStart = timestamps[i];
+            bFrames = 0;
+          }
+        }
+      }
+      const minFps = bucketFps.length ? Math.min(...bucketFps) : avgFps;
+      let hitchesOver33ms = 0;
+      let hitchesOver50ms = 0;
+      let hitchesOver100ms = 0;
+      for (const d of deltas) {
+        if (d > 33.3) hitchesOver33ms += 1;
+        if (d > 50) hitchesOver50ms += 1;
+        if (d > 100) hitchesOver100ms += 1;
+      }
+      return {
+        windowMs: Math.round(totalMs),
+        frames: deltas.length,
+        avg: Math.round(avgFps * 10) / 10,
+        min: Math.round(minFps * 10) / 10,
+        p50: Math.round(pick(0.5) * 100) / 100,
+        p95: Math.round(pick(0.95) * 100) / 100,
+        maxFrameMs: Math.round((sorted.length ? sorted[sorted.length - 1] : 0) * 100) / 100,
+        hitchesOver33ms,
+        hitchesOver50ms,
+        hitchesOver100ms,
+      };
+    }).catch(() => null);
+
+    if (settleWait > 0) {
+      await this.page.waitForTimeout(settleWait);
+    }
+
+    const afterAudit = await this.auditCanvasVisual({ maxWidth: 320 });
+    samples.push(afterAudit.ok ? {
+      tag: 'after',
+      clickIndex: totalClicks,
+      ok: true,
+      source: afterAudit.source,
+      overallLumaMean: afterAudit.lumaMean,
+      upperLumaMean: afterAudit.upperLumaMean,
+      lowerLumaMean: afterAudit.lowerLumaMean,
+      pixelHash: afterAudit.pixelHash,
+      blackSceneLitBottom: afterAudit.blackSceneLitBottom,
+      isAllBlack: afterAudit.isAllBlack,
+    } : { tag: 'after', clickIndex: totalClicks, ok: false });
+
+    const evalSummary = evaluateStressClickSamples(samples);
+    const [longAfter, audioHealth, runtime] = await Promise.all([
+      this.collectLongTasks(),
+      this.collectAudioHealth(),
+      this.inspectRuntime(),
+    ]);
+    const diagAfter = this.getDiagnostics();
+
+    let anomalyShot = null;
+    if (shotPrefix || evalSummary.blackSceneStuckTextbox || evalSummary.frozenUnresponsive) {
+      const name = shotPrefix ? `${shotPrefix}_after` : 'stress_anomaly';
+      anomalyShot = await this.captureShot(name, { fullPage: false });
+    }
+
+    return {
+      ok: !runtime.failureText,
+      clicksSent: totalClicks,
+      intervalMs: stepInterval,
+      point: pt,
+      menuToggle: Boolean(menuToggle),
+      menuTogglesExecuted,
+      fps: rafFps,
+      canvasFrameDelta: {
+        sampleCount: evalSummary.sampleCount,
+        uniqueHashes: evalSummary.uniqueHashes,
+        changedTransitions: evalSummary.changedTransitions,
+      },
+      blackSceneStuckTextbox: evalSummary.blackSceneStuckTextbox,
+      frozenUnresponsive: evalSummary.frozenUnresponsive,
+      samples,
+      afterVisualAudit: afterAudit,
+      longTasksDelta: computeLongTaskDelta(longBefore, longAfter),
+      newConsoleErrors: Math.max(0, diagAfter.consoleErrorCount - diagBefore.consoleErrorCount),
+      newPageErrors: Math.max(0, diagAfter.pageErrorCount - diagBefore.pageErrorCount),
+      newGpuValidationWarnings: Math.max(0, diagAfter.gpuValidationWarningCount - diagBefore.gpuValidationWarningCount),
+      audioHealth,
+      screenshot: anomalyShot,
+      runtime,
     };
   }
 
@@ -870,18 +1602,63 @@ export class PlaytestHarness {
 
   async revealToolbar() {
     await this.page.mouse.move(Math.round(this.viewport.width / 2), 6);
-    await this.page.waitForTimeout(350);
+    await this.page.waitForTimeout(250);
     const handle = this.page.locator('.player-hud-handle').first();
     if (await handle.isVisible().catch(() => false)) {
-      await handle.hover().catch(() => {});
-      await this.page.waitForTimeout(300);
+      await handle.hover({ force: true, timeout: 800 }).catch(() => {});
+      await this.page.waitForTimeout(200);
     }
   }
 
   async syncSave(waitTimeoutMs = 15_000) {
+    // Fast-path BEFORE touching toolbar: GAME_SAVE cores that already auto-synced via 2xx /api/v1/saves
+    // (or review preview already recorded) have a disabled save button and can return in <50ms.
+    const statePre = await this.inspectRuntime();
+    if (!statePre.saveButtonEnabled) {
+      const lastSuccessSave = [...this.saveApiEvents].reverse().find((ev) => ev.status >= 200 && ev.status < 300);
+      if (lastSuccessSave) {
+        return {
+          ok: true,
+          alreadyAutoSynced: true,
+          mode: 'server_save',
+          saveApiEvent: lastSuccessSave,
+          runtime: statePre,
+        };
+      }
+      if (this.currentPurpose === 'review' && statePre.restorePreviewAvailable) {
+        return {
+          ok: true,
+          alreadyAutoSynced: true,
+          mode: 'review_preview',
+          runtime: statePre,
+        };
+      }
+    }
+
     await this.revealToolbar();
     const stateBefore = await this.inspectRuntime();
     if (!stateBefore.saveButtonEnabled) {
+      const lastSuccessSave = [...this.saveApiEvents].reverse().find((ev) => ev.status >= 200 && ev.status < 300);
+      if (lastSuccessSave) {
+        await this.ensureCleanGameplayViewport();
+        return {
+          ok: true,
+          alreadyAutoSynced: true,
+          mode: 'server_save',
+          saveApiEvent: lastSuccessSave,
+          runtime: stateBefore,
+        };
+      }
+      if (this.currentPurpose === 'review' && stateBefore.restorePreviewAvailable) {
+        await this.ensureCleanGameplayViewport();
+        return {
+          ok: true,
+          alreadyAutoSynced: true,
+          mode: 'review_preview',
+          runtime: stateBefore,
+        };
+      }
+      await this.ensureCleanGameplayViewport();
       return {
         ok: false,
         reason: 'save_button_disabled',
@@ -933,8 +1710,12 @@ export class PlaytestHarness {
     await restoreBtn.click({ force: true });
     await this.page.waitForTimeout(1500);
     const bootResult = await this.waitForBoot(bootTimeoutMs);
-    if (bootResult.status === 'running' && settleMs > 0) {
-      await this.page.waitForTimeout(settleMs);
+    if (bootResult.status === 'running') {
+      await this.setProbePhase('playing');
+      await this.ensureCleanGameplayViewport();
+      if (settleMs > 0) {
+        await this.page.waitForTimeout(settleMs);
+      }
     }
     const shot = await this.captureShot('restore_preview_boot', { fullPage: bootResult.status !== 'running' });
     return {
@@ -1051,6 +1832,30 @@ export class PlaytestHarness {
         });
       } else if (op === 'state') {
         results.push({ i, op, runtime: await this.inspectRuntime() });
+      } else if (op === 'visual_audit') {
+        results.push({
+          i, op,
+          audit: await this.auditCanvasVisual({
+            maxWidth: step.maxWidth || 320,
+            saveShotName: step.shotName || null,
+          }),
+        });
+      } else if (op === 'stress_click') {
+        results.push({
+          i, op,
+          stress: await this.stressClick({
+            count: step.count ?? 25,
+            intervalMs: step.intervalMs ?? 180,
+            x: step.x ?? 0.5,
+            y: step.y ?? 0.5,
+            px: Boolean(step.px),
+            menuToggle: Boolean(step.menuToggle),
+            settleMs: step.settleMs ?? 500,
+            shotPrefix: step.shotPrefix || null,
+          }),
+        });
+      } else if (op === 'boot_probe') {
+        results.push({ i, op, probe: await this.bootProbe({}) });
       } else {
         throw new Error(`Unsupported step op: "${op}"`);
       }
@@ -1072,11 +1877,18 @@ export class PlaytestHarness {
     const consoleWarningsSummary = [...this.consoleWarnMap.values()]
       .sort((a, b) => b.count - a.count)
       .slice(0, 50);
+    const gpuValidationWarnings = [...this.gpuValidationWarnMap.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 50);
+    const gpuValidationWarningCount = gpuValidationWarnings.reduce((sum, item) => sum + (item.count || 0), 0);
     return {
+      gpu: this.getGpuTelemetry(),
       consoleErrorCount: base.consoleErrorCount || 0,
       consoleWarningCount: base.consoleWarningCount || 0,
       consoleDistinctErrorCount: this.consoleErrorMap.size,
       consoleDistinctWarningCount: this.consoleWarnMap.size,
+      gpuValidationWarningCount,
+      gpuValidationWarnings,
       pageErrorCount: base.pageErrorCount || 0,
       requestFailedCount: base.requestFailedCount || 0,
       httpErrorCount: base.httpErrorCount || 0,
@@ -1143,6 +1955,11 @@ async function runDaemon(args) {
     const handle = async () => {
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       if (url.pathname === '/health') {
+        const [longTasks, audioHealth] = await Promise.all([
+          harness.collectLongTasks(),
+          harness.collectAudioHealth(),
+        ]);
+        const diag = harness.getDiagnostics();
         return {
           ok: true,
           pid: process.pid,
@@ -1150,25 +1967,57 @@ async function runDaemon(args) {
           defaultCoreId: harness.defaultCoreId || null,
           currentRunId: harness.currentRunId,
           currentGameId: harness.currentGameId,
+          longTasks,
+          audioHealth,
+          gpuValidationWarningCount: diag.gpuValidationWarningCount,
+          gpuValidationWarnings: diag.gpuValidationWarnings,
+          lastBootProbe: harness.lastBootProbe,
         };
       }
       if (url.pathname === '/info') return harness.getGameInfo(body.gameId);
       if (url.pathname === '/set-launch-scheme') return harness.setLaunchScheme(body.gameId, body.schemeId);
       if (url.pathname === '/open') return harness.openGame(body);
+      if (url.pathname === '/boot-probe') return harness.bootProbe(body);
+      if (url.pathname === '/stress-click') return harness.stressClick(body);
+      if (url.pathname === '/visual-audit') return harness.auditCanvasVisual(body);
       if (url.pathname === '/act') return harness.runSteps(body.steps || []);
       if (url.pathname === '/fps') return harness.measureGameFps(body.durationMs || 2500);
       if (url.pathname === '/shot') return harness.captureShot(body.name, { fullPage: Boolean(body.fullPage) });
       if (url.pathname === '/sync-save') return harness.syncSave(body.timeoutMs || 15_000);
       if (url.pathname === '/restore-preview') return harness.restorePreview(body);
       if (url.pathname === '/reload-save') return harness.reloadWithServerSave(body);
-      if (url.pathname === '/state') {
+      if (url.pathname === '/logs') {
+        const [longTasks, audioHealth] = await Promise.all([
+          harness.collectLongTasks(),
+          harness.collectAudioHealth(),
+        ]);
         return {
-          runtime: await harness.inspectRuntime(),
+          ok: true,
+          gpu: harness.getGpuTelemetry(),
+          longTasks,
+          audioHealth,
           telemetry: harness.getDiagnostics(),
+          lastBootProbe: harness.lastBootProbe,
+        };
+      }
+      if (url.pathname === '/state') {
+        const [runtime, longTasks, audioHealth] = await Promise.all([
+          harness.inspectRuntime(),
+          harness.collectLongTasks(),
+          harness.collectAudioHealth(),
+        ]);
+        const gpu = harness.getGpuTelemetry();
+        return {
+          runtime,
+          telemetry: harness.getDiagnostics(),
+          longTasks,
+          audioHealth,
+          lastBootProbe: harness.lastBootProbe,
           gpu: {
             gpu_mode: initInfo.gpu_mode,
             hardware_accelerated: initInfo.hardware_accelerated,
             webgl_renderer: initInfo.webgl_renderer,
+            ...gpu,
           },
         };
       }
